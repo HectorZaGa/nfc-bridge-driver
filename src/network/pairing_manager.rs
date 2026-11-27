@@ -13,8 +13,8 @@ use crate::ipc::events::TrustedDeviceInfo;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
 use ring::digest;
 
-const QR_PAIR_TTL_SECS: u64 = 120;
-const RELAY_LINK_TTL_SECS: u64 = 120;
+const QR_PAIR_TTL_SECS: u64 = 30;
+const RELAY_LINK_TTL_SECS: u64 = 90;
 const RELAY_ENVELOPE_DOMAIN: &[u8] = b"NFC-BRIDGE-RELAY-LINK-ENVELOPE-V1|v1|2026";
 const RELAY_ENVELOPE_AAD: &[u8] = b"nb-link-v1";
 
@@ -92,6 +92,7 @@ pub struct HelloAuthResult {
     pub mobile_id: Option<String>,
     pub device_os: String,
     pub transport: String,
+    pub consumed_pair_token: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -359,6 +360,7 @@ impl PairingManager {
                 mobile_id: None,
                 device_os: "android".to_string(),
                 transport: default_transport,
+                consumed_pair_token: None,
             };
         }
 
@@ -376,6 +378,7 @@ impl PairingManager {
                 mobile_id: None,
                 device_os: "android".to_string(),
                 transport: default_transport,
+                consumed_pair_token: None,
             };
         };
 
@@ -434,6 +437,7 @@ impl PairingManager {
                     mobile_id,
                     device_os,
                     transport,
+                    consumed_pair_token: Some(pair_tok.to_string()),
                 };
             }
 
@@ -460,6 +464,7 @@ impl PairingManager {
                             mobile_id,
                             device_os,
                             transport,
+                            consumed_pair_token: None,
                         };
                     }
                 }
@@ -473,6 +478,7 @@ impl PairingManager {
                 mobile_id,
                 device_os,
                 transport,
+                consumed_pair_token: None,
             };
         }
 
@@ -498,6 +504,7 @@ impl PairingManager {
                     mobile_id,
                     device_os,
                     transport,
+                    consumed_pair_token: None,
                 };
             }
             return HelloAuthResult {
@@ -508,6 +515,7 @@ impl PairingManager {
                 mobile_id,
                 device_os,
                 transport,
+                consumed_pair_token: None,
             };
         }
 
@@ -520,6 +528,7 @@ impl PairingManager {
                 mobile_id,
                 device_os,
                 transport,
+                consumed_pair_token: None,
             }
         } else if let Some(ref label) = clean_name {
             let orphaned_existing = if transport != "usb" {
@@ -536,6 +545,7 @@ impl PairingManager {
                     mobile_id,
                     device_os,
                     transport,
+                    consumed_pair_token: None,
                 };
             }
             let (permanent, effective_name) = self.upsert_trusted_device(
@@ -556,6 +566,7 @@ impl PairingManager {
                 mobile_id,
                 device_os,
                 transport,
+                consumed_pair_token: None,
             }
         } else {
             HelloAuthResult {
@@ -566,6 +577,7 @@ impl PairingManager {
                 mobile_id,
                 device_os,
                 transport,
+                consumed_pair_token: None,
             }
         }
     }

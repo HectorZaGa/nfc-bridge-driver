@@ -976,6 +976,7 @@ impl BridgeTcpServer {
                             return false;
                         }
                         info!("Handshake HELLO_SYN emparejado (nuevo device_token emitido)");
+                        let consumed_tok = auth_res.consumed_pair_token.clone();
                         self.accept_hello_session(
                             device_name,
                             Some(new_device_token),
@@ -990,6 +991,9 @@ impl BridgeTcpServer {
                             out_tx,
                         )
                         .await;
+                        if let Some(pair_token) = consumed_tok {
+                            let _ = self.event_tx.send(IpcEvent::PairingTokenConsumed { pair_token });
+                        }
                         true
                     }
                     HelloAuthOutcome::Trusted { device_name }

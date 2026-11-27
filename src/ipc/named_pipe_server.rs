@@ -266,7 +266,14 @@ impl NamedPipeIpcServer {
 
         let watcher_this = Arc::clone(&self);
         tokio::spawn(async move {
-            let mut last_state: Option<(Option<String>, bool, bool, bool, bool)> = None;
+            let mut last_state: Option<(
+                Vec<crate::ipc::events::TrustedDeviceInfo>,
+                Option<String>,
+                bool,
+                bool,
+                bool,
+                bool,
+            )> = None;
             loop {
                 tokio::select! {
                     _ = watcher_this.snapshot_notify.notified() => {}
@@ -274,6 +281,7 @@ impl NamedPipeIpcServer {
                 }
                 if let Some(snapshot) = watcher_this.build_transport_snapshot() {
                     if let IpcEvent::TransportSnapshot {
+                        ref trusted_devices,
                         ref tcp_ip,
                         bt_available,
                         relay_connected,
@@ -283,6 +291,7 @@ impl NamedPipeIpcServer {
                     } = snapshot
                     {
                         let cur = (
+                            trusted_devices.clone(),
                             tcp_ip.clone(),
                             bt_available,
                             relay_connected,

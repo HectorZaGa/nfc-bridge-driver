@@ -152,6 +152,9 @@ pub enum IpcEvent {
         uri: String,
         share_link: Option<String>,
     },
+    PairingTokenConsumed {
+        pair_token: String,
+    },
     DeviceConnected {
         device_name: String,
         endpoint: String,
