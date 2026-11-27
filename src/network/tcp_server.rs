@@ -757,31 +757,37 @@ impl BridgeTcpServer {
             }
         });
 
+        let pending_hb: Arc<Mutex<Option<(u16, Instant)>>> = Arc::new(Mutex::new(None));
+        let hb_authed = Arc::new(AtomicBool::new(false));
+        let hb_kick = Arc::new(Notify::new());
+
         let hb_tx = out_tx.clone();
-        let hb_event_tx = self.event_tx.clone();
-        let hb_status = Arc::clone(&self.runtime_status);
         let hb_active = Arc::new(AtomicBool::new(true));
         let hb_flag = Arc::clone(&hb_active);
+        let hb_pending = Arc::clone(&pending_hb);
+        let hb_authed_flag = Arc::clone(&hb_authed);
+        let hb_kick_wait = Arc::clone(&hb_kick);
 
         let heartbeat_task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let mut next_seq: u16 = 100;
             while hb_flag.load(Ordering::Relaxed) {
-                interval.tick().await;
-                let start_time = Instant::now();
-                let ping_frame = NfcBridgeFrame::new(MessageType::Heartbeat, 100, vec![]);
-
-                if hb_tx.send(ping_frame).await.is_ok() {
-                    let rtt_ms = start_time.elapsed().as_millis() as u64;
-                    let latency = rtt_ms.max(1);
-                    {
-                        let mut st = hb_status.lock().await;
-                        if st.connected {
-                            st.latency_ms = latency;
-                        }
-                    }
-                    let _ = hb_event_tx.send(IpcEvent::LatencyUpdated { latency_ms: latency });
-                } else {
+                if !hb_authed_flag.load(Ordering::Relaxed) {
+                    hb_kick_wait.notified().await;
+                    continue;
+                }
+                let seq = next_seq;
+                next_seq = if next_seq == u16::MAX { 100 } else { next_seq + 1 };
+                {
+                    let mut pending = hb_pending.lock().await;
+                    *pending = Some((seq, Instant::now()));
+                }
+                let ping_frame = NfcBridgeFrame::new(MessageType::Heartbeat, seq, vec![]);
+                if hb_tx.send(ping_frame).await.is_err() {
                     break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    _ = hb_kick_wait.notified() => {}
                 }
             }
         });
@@ -816,6 +822,7 @@ impl BridgeTcpServer {
                                         require_token,
                                         &peer_endpoint,
                                         &session_cancel,
+                                        &pending_hb,
                                     )
                                     .await;
                                 if just_authed && !authenticated {
@@ -824,6 +831,8 @@ impl BridgeTcpServer {
                                         let mut active = self.active_client_tx.lock().await;
                                         *active = Some(out_tx.clone());
                                     }
+                                    hb_authed.store(true, Ordering::Relaxed);
+                                    hb_kick.notify_one();
                                 }
                             }
                         }
@@ -884,6 +893,7 @@ impl BridgeTcpServer {
         require_token: bool,
         peer_endpoint: &str,
         session_cancel: &Arc<Notify>,
+        pending_hb: &Arc<Mutex<Option<(u16, Instant)>>>,
     ) -> bool {
         match frame.message_type {
             MessageType::HelloSyn => {
@@ -1136,7 +1146,34 @@ impl BridgeTcpServer {
                 let _ = out_tx.send(ack).await;
                 false
             }
-            MessageType::HeartbeatAck => false,
+            MessageType::HeartbeatAck => {
+                if !authenticated {
+                    return false;
+                }
+                let measured = {
+                    let mut pending = pending_hb.lock().await;
+                    if let Some((expected_seq, sent_at)) = *pending {
+                        if expected_seq == frame.sequence_id {
+                            *pending = None;
+                            Some((sent_at.elapsed().as_millis() as u64).max(1))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(latency) = measured {
+                    {
+                        let mut st = self.runtime_status.lock().await;
+                        if st.connected {
+                            st.latency_ms = latency;
+                        }
+                    }
+                    let _ = self.event_tx.send(IpcEvent::LatencyUpdated { latency_ms: latency });
+                }
+                false
+            }
             MessageType::DeviceState => {
                 if !authenticated {
                     return false;
