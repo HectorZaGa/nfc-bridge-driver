@@ -381,7 +381,10 @@ async fn run_driver(shutdown: Option<Arc<Notify>>, log_to_file: bool) -> anyhow:
         Arc::clone(&pairing_mgr),
         Arc::clone(&snapshot_notify),
     ));
-    let aoa_host = Arc::new(UsbAoaHost::new(Arc::clone(&tcp_server)));
+    let aoa_host = Arc::new(UsbAoaHost::with_snapshot_notify(
+        Arc::clone(&tcp_server),
+        Arc::clone(&snapshot_notify),
+    ));
     let bt_server = Arc::new(BluetoothRfcommServer::new(Arc::clone(&tcp_server)));
 
     // 3. Iniciar Servidor IPC (Named Pipe de Windows: \\.\pipe\nfc_bridge_driver)

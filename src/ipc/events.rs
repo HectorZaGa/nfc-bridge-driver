@@ -113,6 +113,14 @@ pub enum IpcEvent {
         #[serde(default)]
         usb_connected: bool,
         #[serde(default)]
+        usb_cable_present: bool,
+        #[serde(default)]
+        usb_peer_name: Option<String>,
+        #[serde(default)]
+        usb_peer_mobile_id: Option<String>,
+        #[serde(default)]
+        usb_peer_os: Option<String>,
+        #[serde(default)]
         driver_version: Option<String>,
         #[serde(default)]
         driver_build_id: Option<String>,

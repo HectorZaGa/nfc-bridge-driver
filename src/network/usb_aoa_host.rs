@@ -64,8 +64,10 @@ pub struct UsbAoaHost {
     coordinator: Arc<BridgeTcpServer>,
     enabled: AtomicBool,
     auto_connect: AtomicBool,
+    cable_present: AtomicBool,
     reset_attempted: AtomicBool,
     wake_notify: Notify,
+    snapshot_notify: Option<Arc<Notify>>,
 }
 
 impl UsbAoaHost {
@@ -74,8 +76,45 @@ impl UsbAoaHost {
             coordinator,
             enabled: AtomicBool::new(true),
             auto_connect: AtomicBool::new(true),
+            cable_present: AtomicBool::new(false),
             reset_attempted: AtomicBool::new(false),
             wake_notify: Notify::new(),
+            snapshot_notify: None,
+        }
+    }
+
+    pub fn with_snapshot_notify(
+        coordinator: Arc<BridgeTcpServer>,
+        snapshot_notify: Arc<Notify>,
+    ) -> Self {
+        Self {
+            coordinator,
+            enabled: AtomicBool::new(true),
+            auto_connect: AtomicBool::new(true),
+            cable_present: AtomicBool::new(false),
+            reset_attempted: AtomicBool::new(false),
+            wake_notify: Notify::new(),
+            snapshot_notify: Some(snapshot_notify),
+        }
+    }
+
+    pub fn is_cable_present(&self) -> bool {
+        self.cable_present.load(Ordering::Relaxed)
+    }
+
+    pub fn wake(&self) {
+        self.wake_notify.notify_waiters();
+    }
+
+    fn set_cable_present(&self, present: bool) {
+        let prev = self.cable_present.swap(present, Ordering::Relaxed);
+        if prev != present {
+            if !present {
+                self.coordinator.clear_last_usb_peer_sync();
+            }
+            if let Some(ref notify) = self.snapshot_notify {
+                notify.notify_one();
+            }
         }
     }
 
@@ -123,6 +162,7 @@ impl UsbAoaHost {
         loop {
             if !self.enabled.load(Ordering::Relaxed) {
                 attempted_devices.clear();
+                self.set_cable_present(false);
                 self.wake_notify.notified().await;
                 continue;
             }
@@ -205,6 +245,7 @@ impl UsbAoaHost {
 
         // Limpiar del historial dispositivos desconectados o que cambiaron de modo USB
         attempted_devices.retain(|k| present_keys.contains(k));
+        self.set_cable_present(!aoa_candidates.is_empty() || !android_candidates.is_empty());
 
         // 1. Priorizar dispositivos que YA están en modo Android Open Accessory (0x18D1:0x2D00..0x2D05)
         for (dev, vid, pid) in aoa_candidates {

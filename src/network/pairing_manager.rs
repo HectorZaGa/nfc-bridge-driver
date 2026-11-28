@@ -17,6 +17,7 @@ const QR_PAIR_TTL_SECS: u64 = 30;
 const RELAY_LINK_TTL_SECS: u64 = 90;
 const RELAY_ENVELOPE_DOMAIN: &[u8] = b"NFC-BRIDGE-RELAY-LINK-ENVELOPE-V1|v1|2026";
 const RELAY_ENVELOPE_AAD: &[u8] = b"nb-link-v1";
+pub const USB_EPHEMERAL_DEVICE_ID: &str = "__usb_live__";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrustedDevice {
@@ -138,7 +139,16 @@ impl PairingManager {
     }
 
     pub fn with_data_dir(data_dir: PathBuf, pc_name: String) -> Self {
-        let trusted = load_trusted_devices(&data_dir.join("trusted_devices.json"));
+        let mut trusted = load_trusted_devices(&data_dir.join("trusted_devices.json"));
+        let before_len = trusted.len();
+        trusted.retain(|d| {
+            !d.transport
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case("usb"))
+        });
+        if trusted.len() != before_len {
+            save_trusted_devices(&data_dir.join("trusted_devices.json"), &trusted);
+        }
         let channel = load_or_create_channel(&data_dir.join("relay_channel.txt"));
         let host_secret = load_or_create_host_secret(&data_dir.join("relay_host_secret.txt"));
         let relay_url = load_relay_url(&data_dir.join("relay_config.json"));
@@ -397,6 +407,25 @@ impl PairingManager {
             .map(normalize_transport_name)
             .filter(|s| !s.is_empty())
             .unwrap_or(default_transport);
+
+        if transport.eq_ignore_ascii_case("usb") {
+            let fallback_label = if device_os == "ios" {
+                "iPhone"
+            } else {
+                "Android Phone"
+            };
+            let resolved_name = clean_name.unwrap_or_else(|| fallback_label.to_string());
+            return HelloAuthResult {
+                outcome: HelloAuthOutcome::LegacyAllowed {
+                    device_name: Some(resolved_name),
+                },
+                device_id: Some(USB_EPHEMERAL_DEVICE_ID.to_string()),
+                mobile_id,
+                device_os,
+                transport: "usb".to_string(),
+                consumed_pair_token: None,
+            };
+        }
 
         if let Some(pair_tok) = parsed
             .pair_token

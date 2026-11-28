@@ -62,6 +62,7 @@ pub struct BridgeTcpServer {
     wfd_host_ip: Arc<StdMutex<Option<String>>>,
     usb_auto_connect: AtomicBool,
     usb_active: AtomicBool,
+    last_usb_peer: StdMutex<Option<(String, Option<String>, Option<String>)>>,
     tcp_rebind_notify: Arc<Notify>,
     pending_switch: Arc<Mutex<Option<(String, oneshot::Sender<bool>)>>>,
     approved_sync_switch: Arc<Mutex<Option<(Option<String>, String, Instant)>>>,
@@ -109,6 +110,7 @@ impl BridgeTcpServer {
             wfd_host_ip: Arc::new(StdMutex::new(None)),
             usb_auto_connect: AtomicBool::new(true),
             usb_active: AtomicBool::new(false),
+            last_usb_peer: StdMutex::new(None),
             tcp_rebind_notify: Arc::new(Notify::new()),
             pending_switch: Arc::new(Mutex::new(None)),
             approved_sync_switch: Arc::new(Mutex::new(None)),
@@ -239,6 +241,29 @@ impl BridgeTcpServer {
 
     pub fn is_usb_connected(&self) -> bool {
         self.usb_active.load(Ordering::Relaxed)
+    }
+
+    pub fn get_last_usb_peer_sync(&self) -> Option<(String, Option<String>, Option<String>)> {
+        self.last_usb_peer.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn clear_last_usb_peer_sync(&self) {
+        if let Ok(mut g) = self.last_usb_peer.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn get_connected_peer_meta_sync(&self) -> Option<(String, Option<String>, Option<String>)> {
+        let st = self.runtime_status.try_lock().ok()?;
+        if st.connected {
+            Some((
+                st.device_name.clone()?,
+                st.mobile_id.clone(),
+                st.device_os.clone(),
+            ))
+        } else {
+            None
+        }
     }
 
     pub fn is_usb_auto_connect(&self) -> bool {
@@ -1313,8 +1338,14 @@ impl BridgeTcpServer {
                 "Android Phone".to_string()
             }
         });
-        self.usb_active
-            .store(peer_endpoint.starts_with("USB-AOA"), Ordering::Relaxed);
+        let is_usb_link =
+            peer_endpoint.starts_with("USB-AOA") || transport.as_deref() == Some("usb");
+        self.usb_active.store(is_usb_link, Ordering::Relaxed);
+        if is_usb_link {
+            if let Ok(mut g) = self.last_usb_peer.lock() {
+                *g = Some((name.clone(), mobile_id.clone(), device_os.clone()));
+            }
+        }
         {
             let mut st = self.runtime_status.lock().await;
             st.connected = true;

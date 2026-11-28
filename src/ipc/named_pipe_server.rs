@@ -179,6 +179,24 @@ impl NamedPipeIpcServer {
             .as_ref()
             .map(|c| c.is_usb_connected())
             .unwrap_or(false);
+        let usb_cable_present = usb_connected
+            || self
+                .usb_aoa
+                .as_ref()
+                .map(|u| u.is_cable_present())
+                .unwrap_or(false);
+        let usb_peer = if usb_cable_present {
+            self.coordinator.as_ref().and_then(|c| {
+                c.get_last_usb_peer_sync()
+                    .or_else(|| c.get_connected_peer_meta_sync())
+            })
+        } else {
+            None
+        };
+        let (usb_peer_name, usb_peer_mobile_id, usb_peer_os) = match usb_peer {
+            Some((n, m, o)) => (Some(n), m, o),
+            None => (None, None, None),
+        };
 
         Some(IpcEvent::TransportSnapshot {
             pc_name: pairing.pc_name().to_string(),
@@ -200,6 +218,10 @@ impl NamedPipeIpcServer {
             usb_enabled,
             usb_auto_connect,
             usb_connected,
+            usb_cable_present,
+            usb_peer_name,
+            usb_peer_mobile_id,
+            usb_peer_os,
             driver_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             driver_build_id: Some(env!("NFC_BRIDGE_BUILD_ID").to_string()),
             tcp_ip_override,
@@ -273,6 +295,9 @@ impl NamedPipeIpcServer {
                 bool,
                 bool,
                 bool,
+                bool,
+                bool,
+                Option<String>,
             )> = None;
             loop {
                 tokio::select! {
@@ -287,6 +312,9 @@ impl NamedPipeIpcServer {
                         relay_connected,
                         wfd_available,
                         network_online,
+                        usb_connected,
+                        usb_cable_present,
+                        ref usb_peer_name,
                         ..
                     } = snapshot
                     {
@@ -297,6 +325,9 @@ impl NamedPipeIpcServer {
                             relay_connected,
                             wfd_available,
                             network_online,
+                            usb_connected,
+                            usb_cable_present,
+                            usb_peer_name.clone(),
                         );
                         if last_state.as_ref() != Some(&cur) {
                             last_state = Some(cur);
@@ -597,99 +628,145 @@ impl NamedPipeIpcServer {
                                                 }
                                             }
                                             IpcCommand::SelectTrustedDevice { device_id } => {
-                                                let target = this
-                                                    .pairing
-                                                    .as_ref()
-                                                    .and_then(|p| p.get_trusted_device(&device_id));
                                                 let mut snapshot_dirty = false;
-                                                if let (Some(target), Some(ref coord)) =
-                                                    (target, this.coordinator.as_ref())
+                                                if device_id
+                                                    == crate::network::pairing_manager::USB_EPHEMERAL_DEVICE_ID
                                                 {
-                                                    let target_tr = target
-                                                        .transport
-                                                        .as_deref()
-                                                        .unwrap_or("tcp")
-                                                        .to_string();
-                                                    if this.ensure_method_enabled(&target_tr).await {
+                                                    if this.ensure_method_enabled("usb").await {
                                                         snapshot_dirty = true;
                                                     }
-                                                    if let IpcEvent::Status {
-                                                        connected: true,
-                                                        device_name: active_name,
-                                                        mobile_id: active_mid,
-                                                        active_device_id,
-                                                        ..
-                                                    } = coord.get_status_event().await
+                                                    if let Some(ref usb) = this.usb_aoa {
+                                                        usb.wake();
+                                                    }
+                                                    if let (Some(ref coord), Some(ref pairing)) =
+                                                        (this.coordinator.as_ref(), this.pairing.as_ref())
                                                     {
-                                                        if active_device_id.as_deref()
-                                                            != Some(device_id.as_str())
+                                                        if let IpcEvent::Status {
+                                                            connected: true,
+                                                            mobile_id: active_mid,
+                                                            active_device_id,
+                                                            ..
+                                                        } = coord.get_status_event().await
                                                         {
-                                                            let same_phone =
-                                                                match (&active_mid, &target.mobile_id)
-                                                                {
-                                                                    (Some(a), Some(b)) => {
-                                                                        a.eq_ignore_ascii_case(b)
-                                                                    }
-                                                                    _ => {
-                                                                        active_name.as_deref()
-                                                                            == Some(
-                                                                                target
-                                                                                    .device_name
-                                                                                    .as_str(),
-                                                                            )
-                                                                    }
-                                                                };
-                                                            if same_phone {
-                                                                if let Some(ref pairing) =
-                                                                    this.pairing
-                                                                {
-                                                                    let (pair_token, _) = pairing
-                                                                        .issue_ephemeral_token_for_method(
-                                                                            &target_tr,
-                                                                        );
-                                                                    let bt_info =
-                                                                        get_local_bluetooth_info();
-                                                                    let wfd = this
-                                                                        .wifi_direct
-                                                                        .as_ref()
-                                                                        .map(|w| w.current_snapshot());
-                                                                    let payload = serde_json::json!({
-                                                                        "transport": target_tr,
-                                                                        "pc_name": pairing.pc_name(),
-                                                                        "tcp_ip": pairing.get_effective_tcp_ip(),
-                                                                        "tcp_port": pairing.get_tcp_port(),
-                                                                        "cert": pairing.get_tcp_cert_sha256(),
-                                                                        "bt_mac": bt_info.map(|(m, _)| m),
-                                                                        "relay_url": pairing.get_relay_url(),
-                                                                        "relay_channel": pairing.get_relay_channel(),
-                                                                        "wfd_ip": wfd.as_ref().and_then(|w| w.ip.clone()),
-                                                                        "wfd_ssid": wfd.as_ref().and_then(|w| w.ssid.clone()),
-                                                                        "wfd_pass": wfd.as_ref().and_then(|w| w.passphrase.clone()),
-                                                                        "pair_token": pair_token,
-                                                                    })
-                                                                    .to_string();
-                                                                    info!(
-                                                                        "Solicitando cambio de transporte del móvil activo hacia '{}' ({})",
-                                                                        target_tr, device_id
-                                                                    );
-                                                                    coord
-                                                                        .mark_approved_sync_switch(
-                                                                            target.mobile_id.clone(),
-                                                                            target_tr.clone(),
-                                                                        )
-                                                                        .await;
-                                                                    coord
-                                                                        .switch_active_transport(
-                                                                            payload,
-                                                                        )
-                                                                        .await;
-                                                                }
-                                                            } else {
+                                                            if active_device_id.as_deref()
+                                                                != Some(
+                                                                    crate::network::pairing_manager::USB_EPHEMERAL_DEVICE_ID,
+                                                                )
+                                                            {
+                                                                let payload = serde_json::json!({
+                                                                    "transport": "usb",
+                                                                    "pc_name": pairing.pc_name(),
+                                                                })
+                                                                .to_string();
                                                                 info!(
-                                                                    "Desconectando perfil actual para priorizar el seleccionado ({})",
-                                                                    device_id
+                                                                    "Solicitando regreso del móvil activo hacia USB AOA"
                                                                 );
-                                                                coord.disconnect_active().await;
+                                                                coord
+                                                                    .mark_approved_sync_switch(
+                                                                        active_mid,
+                                                                        "usb".to_string(),
+                                                                    )
+                                                                    .await;
+                                                                coord
+                                                                    .switch_active_transport(payload)
+                                                                    .await;
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    let target = this
+                                                        .pairing
+                                                        .as_ref()
+                                                        .and_then(|p| p.get_trusted_device(&device_id));
+                                                    if let (Some(target), Some(ref coord)) =
+                                                        (target, this.coordinator.as_ref())
+                                                    {
+                                                        let target_tr = target
+                                                            .transport
+                                                            .as_deref()
+                                                            .unwrap_or("tcp")
+                                                            .to_string();
+                                                        if this.ensure_method_enabled(&target_tr).await {
+                                                            snapshot_dirty = true;
+                                                        }
+                                                        if let IpcEvent::Status {
+                                                            connected: true,
+                                                            device_name: active_name,
+                                                            mobile_id: active_mid,
+                                                            active_device_id,
+                                                            ..
+                                                        } = coord.get_status_event().await
+                                                        {
+                                                            if active_device_id.as_deref()
+                                                                != Some(device_id.as_str())
+                                                            {
+                                                                let same_phone =
+                                                                    match (&active_mid, &target.mobile_id)
+                                                                    {
+                                                                        (Some(a), Some(b)) => {
+                                                                            a.eq_ignore_ascii_case(b)
+                                                                        }
+                                                                        _ => {
+                                                                            active_name.as_deref()
+                                                                                == Some(
+                                                                                    target
+                                                                                        .device_name
+                                                                                        .as_str(),
+                                                                                )
+                                                                        }
+                                                                    };
+                                                                if same_phone {
+                                                                    if let Some(ref pairing) =
+                                                                        this.pairing
+                                                                    {
+                                                                        let (pair_token, _) = pairing
+                                                                            .issue_ephemeral_token_for_method(
+                                                                                &target_tr,
+                                                                            );
+                                                                        let bt_info =
+                                                                            get_local_bluetooth_info();
+                                                                        let wfd = this
+                                                                            .wifi_direct
+                                                                            .as_ref()
+                                                                            .map(|w| w.current_snapshot());
+                                                                        let payload = serde_json::json!({
+                                                                            "transport": target_tr,
+                                                                            "pc_name": pairing.pc_name(),
+                                                                            "tcp_ip": pairing.get_effective_tcp_ip(),
+                                                                            "tcp_port": pairing.get_tcp_port(),
+                                                                            "cert": pairing.get_tcp_cert_sha256(),
+                                                                            "bt_mac": bt_info.map(|(m, _)| m),
+                                                                            "relay_url": pairing.get_relay_url(),
+                                                                            "relay_channel": pairing.get_relay_channel(),
+                                                                            "wfd_ip": wfd.as_ref().and_then(|w| w.ip.clone()),
+                                                                            "wfd_ssid": wfd.as_ref().and_then(|w| w.ssid.clone()),
+                                                                            "wfd_pass": wfd.as_ref().and_then(|w| w.passphrase.clone()),
+                                                                            "pair_token": pair_token,
+                                                                        })
+                                                                        .to_string();
+                                                                        info!(
+                                                                            "Solicitando cambio de transporte del móvil activo hacia '{}' ({})",
+                                                                            target_tr, device_id
+                                                                        );
+                                                                        coord
+                                                                            .mark_approved_sync_switch(
+                                                                                target.mobile_id.clone(),
+                                                                                target_tr.clone(),
+                                                                            )
+                                                                            .await;
+                                                                        coord
+                                                                            .switch_active_transport(
+                                                                                payload,
+                                                                            )
+                                                                            .await;
+                                                                    }
+                                                                } else {
+                                                                    info!(
+                                                                        "Desconectando perfil actual para priorizar el seleccionado ({})",
+                                                                        device_id
+                                                                    );
+                                                                    coord.disconnect_active().await;
+                                                                }
                                                             }
                                                         }
                                                     }
