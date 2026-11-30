@@ -24,7 +24,6 @@ pub const ICC_NOT_PRESENT: u8 = 0x02;        // Sin tarjeta en el campo
 // Estado de comando (bmCommandStatus)
 pub const CMD_STATUS_SUCCESS: u8 = 0x00;
 pub const CMD_STATUS_FAILED: u8 = 0x40;
-pub const CMD_STATUS_TIME_EXTENSION: u8 = 0x80;
 
 /// ATR (Answer To Reset) estándar del ACS ACR122U para tarjetas NFC Tipo 2 (ISO 14443-3A / NTAG215).
 /// Reconocido instantáneamente por emuladores (Ryujinx, Yuzu, Cemu) y PC/SC de Windows.

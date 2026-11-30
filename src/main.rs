@@ -173,10 +173,10 @@ fn handle_cli_commands() -> Option<anyhow::Result<()>> {
         "--service" => {
             #[cfg(windows)]
             {
-                return Some(
+                Some(
                     windows_svc::run()
                         .map_err(|e| anyhow::anyhow!("Error en servicio NfcBridgeDriver: {}", e)),
-                );
+                )
             }
             #[cfg(not(windows))]
             {

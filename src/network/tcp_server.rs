@@ -45,13 +45,18 @@ pub struct DriverRuntimeStatus {
     pub tag_technologies: Vec<String>,
 }
 
+type PendingTransceive = Arc<Mutex<Option<(u16, oneshot::Sender<Vec<u8>>)>>>;
+type LastUsbPeer = StdMutex<Option<(String, Option<String>, Option<String>)>>;
+type PendingSwitch = Arc<Mutex<Option<(String, oneshot::Sender<bool>)>>>;
+type ApprovedSyncSwitch = Arc<Mutex<Option<(Option<String>, String, Instant)>>>;
+
 pub struct BridgeTcpServer {
     event_tx: broadcast::Sender<IpcEvent>,
     ccid_handler: Arc<Mutex<CcidHandler>>,
     pairing: Arc<PairingManager>,
     sequence_counter: AtomicU16,
     active_client_tx: Arc<Mutex<Option<mpsc::Sender<NfcBridgeFrame>>>>,
-    pending_transceive: Arc<Mutex<Option<(u16, oneshot::Sender<Vec<u8>>)>>>,
+    pending_transceive: PendingTransceive,
     runtime_status: Arc<Mutex<DriverRuntimeStatus>>,
     is_paused: AtomicBool,
     read_only_mode: AtomicBool,
@@ -62,18 +67,13 @@ pub struct BridgeTcpServer {
     wfd_host_ip: Arc<StdMutex<Option<String>>>,
     usb_auto_connect: AtomicBool,
     usb_active: AtomicBool,
-    last_usb_peer: StdMutex<Option<(String, Option<String>, Option<String>)>>,
+    last_usb_peer: LastUsbPeer,
     tcp_rebind_notify: Arc<Notify>,
-    pending_switch: Arc<Mutex<Option<(String, oneshot::Sender<bool>)>>>,
-    approved_sync_switch: Arc<Mutex<Option<(Option<String>, String, Instant)>>>,
+    pending_switch: PendingSwitch,
+    approved_sync_switch: ApprovedSyncSwitch,
 }
 
 impl BridgeTcpServer {
-    pub fn new(event_tx: broadcast::Sender<IpcEvent>, ccid_handler: Arc<Mutex<CcidHandler>>) -> Self {
-        let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "NFC Bridge PC".to_string());
-        Self::with_pairing(event_tx, ccid_handler, Arc::new(PairingManager::new(pc_name)))
-    }
-
     pub fn with_pairing(
         event_tx: broadcast::Sender<IpcEvent>,
         ccid_handler: Arc<Mutex<CcidHandler>>,
@@ -910,6 +910,7 @@ impl BridgeTcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn process_frame(
         &self,
         frame: NfcBridgeFrame,
@@ -1317,6 +1318,7 @@ impl BridgeTcpServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn accept_hello_session(
         &self,
         device_name: Option<String>,

@@ -1,4 +1,4 @@
-//! Servidor IPC por Named Pipe de Windows (\\.\pipe\nfc_bridge_driver).
+﻿//! Servidor IPC por Named Pipe de Windows (\\.\pipe\nfc_bridge_driver).
 
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -78,35 +78,7 @@ fn create_pipe_instance(
 }
 
 impl NamedPipeIpcServer {
-    pub fn new(event_sender: broadcast::Sender<IpcEvent>) -> Self {
-        Self {
-            event_sender,
-            coordinator: None,
-            wifi_direct: None,
-            pairing: None,
-            relay_client: None,
-            usb_aoa: None,
-            bluetooth: None,
-            snapshot_notify: Arc::new(Notify::new()),
-        }
-    }
-
-    pub fn with_coordinator(
-        event_sender: broadcast::Sender<IpcEvent>,
-        coordinator: Arc<BridgeTcpServer>,
-    ) -> Self {
-        Self {
-            event_sender,
-            coordinator: Some(coordinator),
-            wifi_direct: None,
-            pairing: None,
-            relay_client: None,
-            usb_aoa: None,
-            bluetooth: None,
-            snapshot_notify: Arc::new(Notify::new()),
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     pub fn with_transports(
         event_sender: broadcast::Sender<IpcEvent>,
         coordinator: Arc<BridgeTcpServer>,
@@ -129,21 +101,43 @@ impl NamedPipeIpcServer {
         }
     }
 
-    fn build_transport_snapshot(&self) -> Option<IpcEvent> {
-        let pairing = self.pairing.as_ref()?;
-        let bt_info = get_local_bluetooth_info();
+    async fn build_transport_snapshot(&self) -> Option<IpcEvent> {
+        let pairing = Arc::clone(self.pairing.as_ref()?);
+        let (
+            bt_info,
+            network_online,
+            tcp_ip,
+            tcp_port,
+            tcp_ip_override,
+            auto_accept_mobile_switch,
+            pairing_ro,
+            relay_url,
+            relay_channel,
+            trusted_devices,
+            pc_name,
+        ) = tokio::task::spawn_blocking(move || {
+            (
+                get_local_bluetooth_info(),
+                has_outbound_network(),
+                pairing.get_effective_tcp_ip(),
+                pairing.get_tcp_port(),
+                pairing.get_tcp_ip_override(),
+                pairing.get_auto_accept_mobile_switch(),
+                pairing.get_read_only_mode(),
+                pairing.get_relay_url(),
+                pairing.get_relay_channel(),
+                pairing.list_trusted_devices(),
+                pairing.pc_name().to_string(),
+            )
+        })
+        .await
+        .ok()?;
         let wfd = self.wifi_direct.as_ref().map(|w| w.current_snapshot());
-        let tcp_ip = pairing.get_effective_tcp_ip();
-        let tcp_port = pairing.get_tcp_port();
-        let tcp_ip_override = pairing.get_tcp_ip_override();
-        let auto_accept_mobile_switch = pairing.get_auto_accept_mobile_switch();
         let read_only_mode = self
             .coordinator
             .as_ref()
             .map(|c| c.is_read_only_mode())
-            .unwrap_or_else(|| pairing.get_read_only_mode());
-        let relay_url = pairing.get_relay_url();
-        let relay_channel = pairing.get_relay_channel();
+            .unwrap_or(pairing_ro);
         let relay_connected = self
             .relay_client
             .as_ref()
@@ -199,7 +193,7 @@ impl NamedPipeIpcServer {
         };
 
         Some(IpcEvent::TransportSnapshot {
-            pc_name: pairing.pc_name().to_string(),
+            pc_name,
             tcp_ip,
             tcp_port,
             bt_available: bt_info.is_some(),
@@ -227,8 +221,8 @@ impl NamedPipeIpcServer {
             tcp_ip_override,
             auto_accept_mobile_switch,
             read_only_mode,
-            trusted_devices: pairing.list_trusted_devices(),
-            network_online: has_outbound_network(),
+            trusted_devices,
+            network_online,
         })
     }
 
@@ -288,7 +282,7 @@ impl NamedPipeIpcServer {
 
         let watcher_this = Arc::clone(&self);
         tokio::spawn(async move {
-            let mut last_state: Option<(
+            type TransportSnapshotKey = (
                 Vec<crate::ipc::events::TrustedDeviceInfo>,
                 Option<String>,
                 bool,
@@ -298,13 +292,14 @@ impl NamedPipeIpcServer {
                 bool,
                 bool,
                 Option<String>,
-            )> = None;
+            );
+            let mut last_state: Option<TransportSnapshotKey> = None;
             loop {
                 tokio::select! {
                     _ = watcher_this.snapshot_notify.notified() => {}
                     _ = tokio::time::sleep(tokio::time::Duration::from_millis(450)) => {}
                 }
-                if let Some(snapshot) = watcher_this.build_transport_snapshot() {
+                if let Some(snapshot) = watcher_this.build_transport_snapshot().await {
                     if let IpcEvent::TransportSnapshot {
                         ref trusted_devices,
                         ref tcp_ip,
@@ -380,7 +375,7 @@ impl NamedPipeIpcServer {
                         let _ = writer.flush().await;
                     }
                 }
-                if let Some(snapshot) = this.build_transport_snapshot() {
+                if let Some(snapshot) = this.build_transport_snapshot().await {
                     if let Ok(json) = serde_json::to_string(&snapshot) {
                         let _ = writer.write_all(format!("{}\n", json).as_bytes()).await;
                         let _ = writer.flush().await;
@@ -415,7 +410,7 @@ impl NamedPipeIpcServer {
                                                 }
                                             }
                                             IpcCommand::GetTransportSnapshot => {
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     if let Ok(json) = serde_json::to_string(&snapshot) {
                                                         if writer.write_all(format!("{}\n", json).as_bytes()).await.is_err() {
                                                             break;
@@ -427,7 +422,7 @@ impl NamedPipeIpcServer {
                                             IpcCommand::IssuePairingToken { method } => {
                                                 let transport_auto_enabled = this.ensure_method_enabled(&method).await;
                                                 if transport_auto_enabled {
-                                                    if let Some(snapshot) = this.build_transport_snapshot() {
+                                                    if let Some(snapshot) = this.build_transport_snapshot().await {
                                                         let _ = this.event_sender.send(snapshot);
                                                     }
                                                 }
@@ -435,7 +430,10 @@ impl NamedPipeIpcServer {
                                                 if let Some(ref pairing) = this.pairing {
                                                     let (pair_token, expires_in_secs) =
                                                         pairing.issue_ephemeral_token_for_method(&method);
-                                                    let bt_info = get_local_bluetooth_info();
+                                                    let bt_info = tokio::task::spawn_blocking(get_local_bluetooth_info)
+                                                        .await
+                                                        .ok()
+                                                        .flatten();
                                                     let wfd = this.wifi_direct.as_ref().map(|w| w.current_snapshot());
                                                     let tcp_ip = pairing.get_effective_tcp_ip();
                                                     let tcp_port = pairing.get_tcp_port();
@@ -471,7 +469,7 @@ impl NamedPipeIpcServer {
                                                 if let Some(ref relay) = this.relay_client {
                                                     relay.notify_config_changed();
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -479,7 +477,7 @@ impl NamedPipeIpcServer {
                                                 if let Some(ref coord) = this.coordinator {
                                                     coord.set_tcp_enabled(enabled).await;
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -501,7 +499,7 @@ impl NamedPipeIpcServer {
                                                         }
                                                     }
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -514,7 +512,7 @@ impl NamedPipeIpcServer {
                                                         coord.disconnect_if_endpoint_starts_with("Bluetooth").await;
                                                     }
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -527,7 +525,7 @@ impl NamedPipeIpcServer {
                                                         coord.disconnect_if_endpoint_starts_with("USB-AOA").await;
                                                     }
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -541,7 +539,7 @@ impl NamedPipeIpcServer {
                                                 if let Some(ref coord) = this.coordinator {
                                                     coord.set_usb_auto_connect(enabled).await;
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -551,7 +549,7 @@ impl NamedPipeIpcServer {
                                                     .as_ref()
                                                     .and_then(|p| p.revoke_trusted_device(&device_id));
                                                 if let Some(removed_info) = removed {
-                                                    if let (Some(ref coord), Some(ref pairing)) =
+                                                    if let (Some(coord), Some(pairing)) =
                                                         (this.coordinator.as_ref(), this.pairing.as_ref())
                                                     {
                                                         coord.clear_last_active_device().await;
@@ -609,7 +607,7 @@ impl NamedPipeIpcServer {
                                                         }
                                                     }
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -623,7 +621,7 @@ impl NamedPipeIpcServer {
                                                         coord.update_active_device_name(&device_id, &clean_name).await;
                                                     }
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -638,7 +636,7 @@ impl NamedPipeIpcServer {
                                                     if let Some(ref usb) = this.usb_aoa {
                                                         usb.wake();
                                                     }
-                                                    if let (Some(ref coord), Some(ref pairing)) =
+                                                    if let (Some(coord), Some(pairing)) =
                                                         (this.coordinator.as_ref(), this.pairing.as_ref())
                                                     {
                                                         if let IpcEvent::Status {
@@ -678,7 +676,7 @@ impl NamedPipeIpcServer {
                                                         .pairing
                                                         .as_ref()
                                                         .and_then(|p| p.get_trusted_device(&device_id));
-                                                    if let (Some(target), Some(ref coord)) =
+                                                    if let (Some(target), Some(coord)) =
                                                         (target, this.coordinator.as_ref())
                                                     {
                                                         let target_tr = target
@@ -723,8 +721,10 @@ impl NamedPipeIpcServer {
                                                                             .issue_ephemeral_token_for_method(
                                                                                 &target_tr,
                                                                             );
-                                                                        let bt_info =
-                                                                            get_local_bluetooth_info();
+                                                                        let bt_info = tokio::task::spawn_blocking(get_local_bluetooth_info)
+                                                                            .await
+                                                                            .ok()
+                                                                            .flatten();
                                                                         let wfd = this
                                                                             .wifi_direct
                                                                             .as_ref()
@@ -773,7 +773,7 @@ impl NamedPipeIpcServer {
                                                 }
                                                 if snapshot_dirty {
                                                     if let Some(snapshot) =
-                                                        this.build_transport_snapshot()
+                                                        this.build_transport_snapshot().await
                                                     {
                                                         let _ = this.event_sender.send(snapshot);
                                                     }
@@ -790,37 +790,40 @@ impl NamedPipeIpcServer {
                                                     if old_port != new_port {
                                                         #[cfg(windows)]
                                                         {
-                                                            use std::os::windows::process::CommandExt;
-                                                            let port_str = new_port.to_string();
-                                                            for proto in ["TCP", "UDP"] {
-                                                                let _ = std::process::Command::new("netsh")
-                                                                    .args([
-                                                                        "advfirewall", "firewall", "delete", "rule",
-                                                                        &format!("name=NFC Bridge Driver Custom {}", proto),
-                                                                    ])
-                                                                    .creation_flags(0x0800_0000)
-                                                                    .status();
-                                                                if new_port != 45362 {
+                                                            let _ = tokio::task::spawn_blocking(move || {
+                                                                use std::os::windows::process::CommandExt;
+                                                                let port_str = new_port.to_string();
+                                                                for proto in ["TCP", "UDP"] {
                                                                     let _ = std::process::Command::new("netsh")
                                                                         .args([
-                                                                            "advfirewall", "firewall", "add", "rule",
+                                                                            "advfirewall", "firewall", "delete", "rule",
                                                                             &format!("name=NFC Bridge Driver Custom {}", proto),
-                                                                            "dir=in", "action=allow",
-                                                                            &format!("protocol={}", proto),
-                                                                            &format!("localport={}", port_str),
-                                                                            "profile=any",
                                                                         ])
                                                                         .creation_flags(0x0800_0000)
                                                                         .status();
+                                                                    if new_port != 45362 {
+                                                                        let _ = std::process::Command::new("netsh")
+                                                                            .args([
+                                                                                "advfirewall", "firewall", "add", "rule",
+                                                                                &format!("name=NFC Bridge Driver Custom {}", proto),
+                                                                                "dir=in", "action=allow",
+                                                                                &format!("protocol={}", proto),
+                                                                                &format!("localport={}", port_str),
+                                                                                "profile=any",
+                                                                            ])
+                                                                            .creation_flags(0x0800_0000)
+                                                                            .status();
+                                                                    }
                                                                 }
-                                                            }
+                                                            })
+                                                            .await;
                                                         }
                                                         if let Some(ref coord) = this.coordinator {
                                                             coord.trigger_tcp_rebind();
                                                         }
                                                     }
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -828,7 +831,7 @@ impl NamedPipeIpcServer {
                                                 if let Some(ref pairing) = this.pairing {
                                                     pairing.set_auto_accept_mobile_switch(enabled);
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }
@@ -838,7 +841,7 @@ impl NamedPipeIpcServer {
                                                 } else if let Some(ref pairing) = this.pairing {
                                                     pairing.set_read_only_mode(enabled);
                                                 }
-                                                if let Some(snapshot) = this.build_transport_snapshot() {
+                                                if let Some(snapshot) = this.build_transport_snapshot().await {
                                                     let _ = this.event_sender.send(snapshot);
                                                 }
                                             }

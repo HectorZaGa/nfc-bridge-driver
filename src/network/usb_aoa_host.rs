@@ -12,7 +12,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusb::{Context, Device, Direction, Recipient, RequestType, TransferType, UsbContext};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -57,7 +57,6 @@ type UsbDeviceKey = (u8, u8, u16, u16);
 
 struct UsbBackend {
     ctx: Context,
-    using_usbdk: bool,
 }
 
 pub struct UsbAoaHost {
@@ -71,18 +70,6 @@ pub struct UsbAoaHost {
 }
 
 impl UsbAoaHost {
-    pub fn new(coordinator: Arc<BridgeTcpServer>) -> Self {
-        Self {
-            coordinator,
-            enabled: AtomicBool::new(true),
-            auto_connect: AtomicBool::new(true),
-            cable_present: AtomicBool::new(false),
-            reset_attempted: AtomicBool::new(false),
-            wake_notify: Notify::new(),
-            snapshot_notify: None,
-        }
-    }
-
     pub fn with_snapshot_notify(
         coordinator: Arc<BridgeTcpServer>,
         snapshot_notify: Arc<Notify>,
@@ -142,21 +129,16 @@ impl UsbAoaHost {
         self.wake_notify.notify_waiters();
     }
 
-    fn init_usb_backend(_warn_if_missing_usbdk: bool) -> anyhow::Result<UsbBackend> {
+    fn init_usb_backend() -> anyhow::Result<UsbBackend> {
         let ctx = Context::new()?;
         info!("Backend USB AOA activo con WinUSB nativo de Windows.");
-        Ok(UsbBackend {
-            ctx,
-            using_usbdk: true,
-        })
+        Ok(UsbBackend { ctx })
     }
 
     pub async fn run(self: Arc<Self>) {
         info!("Monitor USB AOA (Android Open Accessory) iniciado.");
 
         let mut backend: Option<UsbBackend> = None;
-        let mut warn_missing = true;
-        let mut last_usbdk_retry = Instant::now();
         let mut attempted_devices: HashSet<UsbDeviceKey> = HashSet::new();
 
         loop {
@@ -170,24 +152,9 @@ impl UsbAoaHost {
                 attempted_devices.clear();
             }
 
-            let need_usbdk_upgrade = backend
-                .as_ref()
-                .map(|b| !b.using_usbdk && last_usbdk_retry.elapsed() >= Duration::from_secs(10))
-                .unwrap_or(true);
-
-            if need_usbdk_upgrade {
-                // Asegurar init_count == 0 en libusb para que reevalúe UsbDkHelper.dll si recién se instaló.
-                let was_non_usbdk = backend.as_ref().map(|b| !b.using_usbdk).unwrap_or(false);
-                backend = None;
-
-                match Self::init_usb_backend(warn_missing) {
+            if backend.is_none() {
+                match Self::init_usb_backend() {
                     Ok(new_backend) => {
-                        if new_backend.using_usbdk && was_non_usbdk {
-                            // Al pasar a UsbDk en caliente, reintentar dispositivos ya conectados.
-                            attempted_devices.clear();
-                        }
-                        warn_missing = false;
-                        last_usbdk_retry = Instant::now();
                         backend = Some(new_backend);
                     }
                     Err(e) => {

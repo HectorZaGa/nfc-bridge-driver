@@ -82,10 +82,6 @@ fn register_windows_network_notifier(net_notify: Arc<Notify>) {
 fn register_windows_network_notifier(_net_notify: Arc<Notify>) {}
 
 impl RelayClient {
-    pub fn new(coordinator: Arc<BridgeTcpServer>, pairing: Arc<PairingManager>) -> Self {
-        Self::with_snapshot_notify(coordinator, pairing, Arc::new(Notify::new()))
-    }
-
     pub fn with_snapshot_notify(
         coordinator: Arc<BridgeTcpServer>,
         pairing: Arc<PairingManager>,

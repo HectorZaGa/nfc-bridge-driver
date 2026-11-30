@@ -324,21 +324,6 @@ impl PairingManager {
         (token, ttl_secs)
     }
 
-    /// Valida el payload de `HELLO_SYN`. Si recibe un `pair_token` vigente, lo consume y genera
-    /// un `device_token` permanente para el perfil guardado del móvil.
-    pub fn validate_hello_payload(&self, payload: &[u8]) -> HelloAuthOutcome {
-        self.validate_hello_payload_for_transport(payload, false)
-    }
-
-    pub fn validate_hello_payload_for_transport(
-        &self,
-        payload: &[u8],
-        require_token: bool,
-    ) -> HelloAuthOutcome {
-        self.validate_hello_payload_with_meta(payload, require_token, "tcp", "")
-            .outcome
-    }
-
     pub fn validate_hello_payload_with_meta(
         &self,
         payload: &[u8],
@@ -846,6 +831,7 @@ impl PairingManager {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn build_qr_and_link(
         &self,
         method: &str,
@@ -998,10 +984,10 @@ fn encode_cert_qr_param(hex64: &str) -> String {
 
 pub fn to_ws_base(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("https://") {
-        format!("wss://{}", &trimmed[8..])
-    } else if trimmed.starts_with("http://") {
-        format!("ws://{}", &trimmed[7..])
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{}", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{}", rest)
     } else {
         trimmed.to_string()
     }
@@ -1009,10 +995,10 @@ pub fn to_ws_base(raw: &str) -> String {
 
 pub fn to_http_base(raw: &str) -> String {
     let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.starts_with("wss://") {
-        format!("https://{}", &trimmed[6..])
-    } else if trimmed.starts_with("ws://") {
-        format!("http://{}", &trimmed[5..])
+    if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{}", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{}", rest)
     } else {
         trimmed.to_string()
     }
@@ -1062,7 +1048,7 @@ fn encode_hex_if_prefixed(input: &str, prefix: &str) -> Option<Vec<u8>> {
     }
     let bytes = rest.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let hi = (pair[0] as char).to_digit(16)? as u8;
         let lo = (pair[1] as char).to_digit(16)? as u8;
         out.push((hi << 4) | lo);
@@ -1207,7 +1193,7 @@ fn decrypt_relay_envelope(encoded: &str) -> Option<(String, String, String, Stri
 
 fn base64url_encode_nopad(data: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    let mut out = String::with_capacity((data.len() * 4 + 2) / 3);
+    let mut out = String::with_capacity((data.len() * 4).div_ceil(3));
     let mut i = 0;
     while i < data.len() {
         let b0 = data[i] as u32;
@@ -1287,7 +1273,7 @@ fn unix_now_secs() -> u64 {
 }
 
 fn generate_random_hex_token(prefix: &str, hex_chars: usize) -> String {
-    let byte_len = (hex_chars + 1) / 2;
+    let byte_len = hex_chars.div_ceil(2);
     let mut bytes = vec![0u8; byte_len.max(8)];
     if getrandom::getrandom(&mut bytes).is_err() {
         let nanos = SystemTime::now()
@@ -1439,20 +1425,20 @@ mod tests {
     #[test]
     fn test_ephemeral_token_single_use_and_permanent_device_token() {
         let dir = temp_dir("pair_once");
-        let mgr = PairingManager::with_data_dir(dir.clone(), "HECTOR-MASTER".to_string());
+        let mgr = PairingManager::with_data_dir(dir.clone(), "TEST-PC".to_string());
         let (pair_token, ttl) = mgr.issue_ephemeral_token();
         assert_eq!(ttl, QR_PAIR_TTL_SECS);
         let (_, link_ttl) = mgr.issue_ephemeral_token_for_method("relay_link");
         assert_eq!(link_ttl, RELAY_LINK_TTL_SECS);
 
-        let syn1 = format!(r#"{{"device_name":"Morduuk","pair_token":"{}"}}"#, pair_token);
-        let outcome1 = mgr.validate_hello_payload(syn1.as_bytes());
+        let syn1 = format!(r#"{{"device_name":"TestPhone","pair_token":"{}"}}"#, pair_token);
+        let outcome1 = mgr.validate_hello_payload_with_meta(syn1.as_bytes(), false, "tcp", "").outcome;
         let permanent = match outcome1 {
             HelloAuthOutcome::Paired {
                 device_name,
                 new_device_token,
             } => {
-                assert_eq!(device_name.as_deref(), Some("Morduuk"));
+                assert_eq!(device_name.as_deref(), Some("TestPhone"));
                 assert!(new_device_token.starts_with("DEV-"));
                 new_device_token
             }
@@ -1460,16 +1446,16 @@ mod tests {
         };
 
         // Reusing the same QR pair_token must be rejected
-        let outcome_replay = mgr.validate_hello_payload(syn1.as_bytes());
+        let outcome_replay = mgr.validate_hello_payload_with_meta(syn1.as_bytes(), false, "tcp", "").outcome;
         assert!(matches!(outcome_replay, HelloAuthOutcome::Rejected { .. }));
 
         // Reconnecting with the permanent device_token succeeds even after restart
-        let mgr_reloaded = PairingManager::with_data_dir(dir.clone(), "HECTOR-MASTER".to_string());
-        let syn2 = format!(r#"{{"device_name":"Morduuk","device_token":"{}"}}"#, permanent);
+        let mgr_reloaded = PairingManager::with_data_dir(dir.clone(), "TEST-PC".to_string());
+        let syn2 = format!(r#"{{"device_name":"TestPhone","device_token":"{}"}}"#, permanent);
         assert_eq!(
-            mgr_reloaded.validate_hello_payload(syn2.as_bytes()),
+            mgr_reloaded.validate_hello_payload_with_meta(syn2.as_bytes(), false, "tcp", "").outcome,
             HelloAuthOutcome::Trusted {
-                device_name: Some("Morduuk".to_string())
+                device_name: Some("TestPhone".to_string())
             }
         );
 
@@ -1521,14 +1507,14 @@ mod tests {
     #[test]
     fn test_relay_requires_token_and_validates_urls() {
         let dir = temp_dir("relay_sec");
-        let mgr = PairingManager::with_data_dir(dir.clone(), "HECTOR-MASTER".to_string());
+        let mgr = PairingManager::with_data_dir(dir.clone(), "TEST-PC".to_string());
         assert!(mgr.get_relay_host_secret().starts_with("host-"));
         assert!(!is_allowed_relay_url("https://evil.com/path/../../"));
         assert!(is_allowed_relay_url("https://nfc-bridge-relay.example.workers.dev"));
         assert!(!is_allowed_relay_url("ws://public.example.com"));
         assert!(is_allowed_relay_url("ws://127.0.0.1:8787"));
 
-        let rejected = mgr.validate_hello_payload_for_transport(b"", true);
+        let rejected = mgr.validate_hello_payload_with_meta(b"", true, "tcp", "").outcome;
         assert!(matches!(rejected, HelloAuthOutcome::Rejected { .. }));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1537,25 +1523,25 @@ mod tests {
     #[test]
     fn test_list_and_revoke_trusted_devices_without_leaking_token() {
         let dir = temp_dir("trusted_list");
-        let mgr = PairingManager::with_data_dir(dir.clone(), "HECTOR-MASTER".to_string());
+        let mgr = PairingManager::with_data_dir(dir.clone(), "TEST-PC".to_string());
         let (tok, _) = mgr.issue_ephemeral_token();
         let syn = format!(
-            r#"{{"device_name":"HectorZaGa","pair_token":"{}","paused":true}}"#,
+            r#"{{"device_name":"TestPhone","pair_token":"{}","paused":true}}"#,
             tok
         );
         assert!(parse_hello_paused(syn.as_bytes()));
         assert!(matches!(
-            mgr.validate_hello_payload(syn.as_bytes()),
+            mgr.validate_hello_payload_with_meta(syn.as_bytes(), false, "tcp", "").outcome,
             HelloAuthOutcome::Paired { .. }
         ));
 
         let listed = mgr.list_trusted_devices();
         assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].device_name, "HectorZaGa");
+        assert_eq!(listed[0].device_name, "TestPhone");
         assert!(listed[0].device_id.starts_with("dev-"));
 
         let removed = mgr.revoke_trusted_device(&listed[0].device_id);
-        assert_eq!(removed.as_ref().map(|d| d.device_name.as_str()), Some("HectorZaGa"));
+        assert_eq!(removed.as_ref().map(|d| d.device_name.as_str()), Some("TestPhone"));
         assert!(mgr.list_trusted_devices().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1564,24 +1550,24 @@ mod tests {
     #[test]
     fn test_expired_pair_falls_back_to_valid_device_token_for_local_transport() {
         let dir = temp_dir("pair_fallback");
-        let mgr = PairingManager::with_data_dir(dir.clone(), "HECTOR-MASTER".to_string());
+        let mgr = PairingManager::with_data_dir(dir.clone(), "TEST-PC".to_string());
         let (tok, _) = mgr.issue_ephemeral_token();
-        let first = format!(r#"{{"device_name":"HectorZaG","pair_token":"{}"}}"#, tok);
-        let dev_token = match mgr.validate_hello_payload(first.as_bytes()) {
+        let first = format!(r#"{{"device_name":"TestPhone","pair_token":"{}"}}"#, tok);
+        let dev_token = match mgr.validate_hello_payload_with_meta(first.as_bytes(), false, "tcp", "").outcome {
             HelloAuthOutcome::Paired { new_device_token, .. } => new_device_token,
             other => panic!("expected Paired, got {:?}", other),
         };
 
         let stale_local = format!(
-            r#"{{"device_name":"HectorZaG","pair_token":"PAIR-EXPIRED","device_token":"{}"}}"#,
+            r#"{{"device_name":"TestPhone","pair_token":"PAIR-EXPIRED","device_token":"{}"}}"#,
             dev_token
         );
         assert!(matches!(
-            mgr.validate_hello_payload_for_transport(stale_local.as_bytes(), false),
+            mgr.validate_hello_payload_with_meta(stale_local.as_bytes(), false, "tcp", "").outcome,
             HelloAuthOutcome::Trusted { .. }
         ));
         assert!(matches!(
-            mgr.validate_hello_payload_for_transport(stale_local.as_bytes(), true),
+            mgr.validate_hello_payload_with_meta(stale_local.as_bytes(), true, "tcp", "").outcome,
             HelloAuthOutcome::Rejected { .. }
         ));
 
@@ -1591,11 +1577,11 @@ mod tests {
     #[test]
     fn test_device_os_normalization_and_persistence() {
         let dir = temp_dir("device_os_meta");
-        let mgr = PairingManager::with_data_dir(dir.clone(), "HECTOR-MASTER".to_string());
+        let mgr = PairingManager::with_data_dir(dir.clone(), "TEST-PC".to_string());
 
         let (tok_ios, _) = mgr.issue_ephemeral_token();
         let syn_ios = format!(
-            r#"{{"device_name":"iPhone de Hector","mobile_id":"IOS1-2222-3333","device_os":"iOS","transport":"relay","pair_token":"{}"}}"#,
+            r#"{{"device_name":"Test iPhone","mobile_id":"IOS1-2222-3333","device_os":"iOS","transport":"relay","pair_token":"{}"}}"#,
             tok_ios
         );
         let res_ios = mgr.validate_hello_payload_with_meta(

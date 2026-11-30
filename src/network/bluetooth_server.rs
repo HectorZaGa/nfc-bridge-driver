@@ -389,7 +389,7 @@ mod windows_bt {
 
                 if ready == 0 {
                     idle_cycles = idle_cycles.wrapping_add(1);
-                    if idle_cycles % 6 == 0 {
+                    if idle_cycles.is_multiple_of(6) {
                         // Si BTHUSB reinicia el dongle, accept() puede quedar colgado sin error pero el handle del radio falla.
                         if let Err(reason) = check_radio_healthy(&radio_guard, radio_addr) {
                             warn!(

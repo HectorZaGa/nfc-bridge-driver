@@ -546,7 +546,7 @@ mod windows_wfd {
                 return Ok(());
             }
             ticks = ticks.wrapping_add(1);
-            if ticks % 14 == 0 {
+            if ticks.is_multiple_of(14) {
                 if let Err(reason) = check_wlan_ready() {
                     let _ = publisher.Stop();
                     anyhow::bail!("Adaptador WLAN perdido: {}", reason);

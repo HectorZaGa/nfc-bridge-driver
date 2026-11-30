@@ -95,7 +95,7 @@ impl UsbIpServer {
         // 1. Fase de Handshake y Negociación OP
         loop {
             let mut op_header = [0u8; 8];
-            if let Err(_) = socket.read_exact(&mut op_header).await {
+            if socket.read_exact(&mut op_header).await.is_err() {
                 return Ok(()); // Desconexión limpia
             }
 
@@ -147,8 +147,9 @@ impl UsbIpServer {
     }
 
     /// Construye el paquete de respuesta OP_REP_DEVLIST (320 bytes totales)
+    /// Construye el paquete de respuesta OP_REP_DEVLIST (328 bytes totales con 1 interfaz)
     pub fn build_rep_devlist() -> Vec<u8> {
-        let mut buf = Vec::with_capacity(320);
+        let mut buf = Vec::with_capacity(328);
 
         // Header (8 bytes)
         buf.extend_from_slice(&USBIP_VERSION.to_be_bytes());
@@ -158,7 +159,7 @@ impl UsbIpServer {
         // ndev = 1 (4 bytes)
         buf.extend_from_slice(&1u32.to_be_bytes());
 
-        // Device info (308 bytes)
+        // Device info (312 bytes)
         Self::append_device_info(&mut buf);
 
         // Interface info para cada interfaz (1 interfaz = 4 bytes)
@@ -170,9 +171,9 @@ impl UsbIpServer {
         buf
     }
 
-    /// Construye el paquete de respuesta OP_REP_IMPORT (316 bytes totales si status == 0)
+    /// Construye el paquete de respuesta OP_REP_IMPORT (320 bytes totales si status == 0)
     pub fn build_rep_import(status: u32) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(316);
+        let mut buf = Vec::with_capacity(320);
 
         // Header (8 bytes)
         buf.extend_from_slice(&USBIP_VERSION.to_be_bytes());
@@ -180,7 +181,7 @@ impl UsbIpServer {
         buf.extend_from_slice(&status.to_be_bytes());
 
         if status == 0 {
-            // Device info (308 bytes)
+            // Device info (312 bytes)
             Self::append_device_info(&mut buf);
         }
 
@@ -231,7 +232,7 @@ impl UsbIpServer {
 
         loop {
             let mut header_buf = [0u8; 48];
-            if let Err(_) = socket.read_exact(&mut header_buf).await {
+            if socket.read_exact(&mut header_buf).await.is_err() {
                 info!("Cliente USB/IP desconectado.");
                 return Ok(());
             }
@@ -276,7 +277,7 @@ impl UsbIpServer {
                             debug!("URB Bulk-OUT (EP 1): {} bytes recibidos", out_data.len());
                             let mut handler = ccid_handler.lock().await;
                             let transceive_cb = transceive_fn.clone();
-                            let resp = handler.process_ccid_command(&out_data, move |req| transceive_cb(req)).await;
+                            let resp = handler.process_ccid_command(&out_data, transceive_cb).await;
 
                             if !resp.is_empty() {
                                 pending_bulk_in_responses.push_back(resp);
