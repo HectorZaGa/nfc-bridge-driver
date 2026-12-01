@@ -48,6 +48,7 @@ pub enum IpcCommand {
     },
     SetAutoAcceptMobileSwitch { enabled: bool },
     RespondMobileSwitch { request_id: String, accept: bool },
+    InspectAttachedTag,
 }
 
 /// Eventos emitidos en tiempo real por el Driver hacia las aplicaciones de escritorio.
@@ -175,6 +176,33 @@ pub enum IpcEvent {
         uid: String,
         technologies: Vec<String>,
         is_ntag215: bool,
+    },
+    TagInspected {
+        uid: String,
+        #[serde(default)]
+        technologies: Vec<String>,
+        #[serde(default)]
+        atqa_hex: String,
+        #[serde(default)]
+        sak_hex: String,
+        #[serde(default)]
+        historical_hex: String,
+        #[serde(default)]
+        get_version_hex: Option<String>,
+        #[serde(default)]
+        pages_hex: String,
+        #[serde(default)]
+        page_size: u8,
+        #[serde(default)]
+        cfg_pages_hex: Option<String>,
+        #[serde(default)]
+        cfg_start_page: Option<u16>,
+        #[serde(default)]
+        type4_cc_hex: Option<String>,
+        #[serde(default)]
+        type4_ndef_hex: String,
+        #[serde(default)]
+        read_error: Option<String>,
     },
     TagDetached,
     Error {

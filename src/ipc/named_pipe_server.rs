@@ -874,6 +874,14 @@ impl NamedPipeIpcServer {
                                                             coord.clear_last_active_device().await;
                                                             coord.disconnect_active().await;
                                                         }
+                                                        IpcCommand::InspectAttachedTag => {
+                                                            let coord_clone = Arc::clone(coord);
+                                                            let tx_clone = this.event_sender.clone();
+                                                            tokio::spawn(async move {
+                                                                let evt = coord_clone.inspect_attached_tag().await;
+                                                                let _ = tx_clone.send(evt);
+                                                            });
+                                                        }
                                                         IpcCommand::SetUsbPriority { .. }
                                                         | IpcCommand::SetUsbEnabled { .. }
                                                         | IpcCommand::SetTcpEnabled { .. }

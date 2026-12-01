@@ -24,7 +24,7 @@ use crate::network::tls_cert;
 use crate::protocol::codec::{FrameCodec, StreamFrameDecoder};
 use crate::protocol::constants::DEFAULT_TCP_PORT;
 use crate::protocol::crc::compute_crc16;
-use crate::protocol::frame::NfcBridgeFrame;
+use crate::protocol::frame::{NfcBridgeFrame, TagInfo};
 use crate::protocol::message_type::{MessageType, TransceiveStatus};
 
 #[derive(Debug, Clone, Default)]
@@ -43,6 +43,7 @@ pub struct DriverRuntimeStatus {
     pub tag_present: bool,
     pub tag_uid: Option<String>,
     pub tag_technologies: Vec<String>,
+    pub current_tag: Option<TagInfo>,
 }
 
 type PendingTransceive = Arc<Mutex<Option<(u16, oneshot::Sender<Vec<u8>>)>>>;
@@ -442,6 +443,7 @@ impl BridgeTcpServer {
                 st.tag_present = false;
                 st.tag_uid = None;
                 st.tag_technologies.clear();
+                st.current_tag = None;
             }
         }
         if paused {
@@ -728,6 +730,222 @@ impl BridgeTcpServer {
         }
     }
 
+    /// Realiza una lectura técnica completa (solo lectura) de la etiqueta actualmente presente.
+    pub async fn inspect_attached_tag(&self) -> IpcEvent {
+        let (connected, paused, tag_opt, techs) = {
+            let st = self.runtime_status.lock().await;
+            (
+                st.connected,
+                st.paused || self.is_paused.load(Ordering::Relaxed),
+                st.current_tag.clone(),
+                st.tag_technologies.clone(),
+            )
+        };
+
+        let Some(tag) = tag_opt.filter(|_| connected && !paused) else {
+            return IpcEvent::TagInspected {
+                uid: String::new(),
+                technologies: Vec::new(),
+                atqa_hex: String::new(),
+                sak_hex: String::new(),
+                historical_hex: String::new(),
+                get_version_hex: None,
+                pages_hex: String::new(),
+                page_size: 4,
+                cfg_pages_hex: None,
+                cfg_start_page: None,
+                type4_cc_hex: None,
+                type4_ndef_hex: String::new(),
+                read_error: Some(if !connected {
+                    "Dispositivo desconectado".to_string()
+                } else if paused {
+                    "Puente NFC en pausa".to_string()
+                } else {
+                    "No hay ninguna etiqueta NFC presente".to_string()
+                }),
+            };
+        };
+
+        let uid = tag.uid_hex();
+        let atqa_hex = if tag.atqa != 0 {
+            format!("0x{:04X}", tag.atqa)
+        } else {
+            String::new()
+        };
+        let sak_hex = if tag.is_nfc_a() || tag.sak != 0 {
+            format!("0x{:02X}", tag.sak)
+        } else {
+            String::new()
+        };
+        let historical_hex = encode_hex_upper(&tag.historical_bytes);
+
+        let mut get_version_hex: Option<String> = None;
+        let mut pages_buf: Vec<u8> = Vec::new();
+        let mut page_size: u8 = 4;
+        let mut cfg_pages_hex: Option<String> = None;
+        let mut cfg_start_page: Option<u16> = None;
+        let mut type4_cc_hex: Option<String> = None;
+        let mut type4_ndef_buf: Vec<u8> = Vec::new();
+        let mut read_error: Option<String> = None;
+
+        if tag.is_iso_dep() {
+            // 1) GET_VERSION ISO-wrapped (DESFire / NTAG 424 DNA)
+            if let Some(resp) = self.transceive(vec![0x90, 0x60, 0x00, 0x00, 0x00]).await {
+                if resp.len() >= 9
+                    && (resp.ends_with(&[0x91, 0xAF])
+                        || resp.ends_with(&[0x90, 0x00])
+                        || resp.ends_with(&[0x91, 0x00]))
+                {
+                    get_version_hex = Some(encode_hex_upper(&resp[..resp.len() - 2]));
+                }
+            }
+            // 2) Type 4 NDEF Tag Application
+            if is_sw_ok_opt(
+                self.transceive(vec![
+                    0x00, 0xA4, 0x04, 0x00, 0x07, 0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00,
+                ])
+                .await
+                .as_deref(),
+            ) && is_sw_ok_opt(
+                self.transceive(vec![0x00, 0xA4, 0x00, 0x0C, 0x02, 0xE1, 0x03])
+                    .await
+                    .as_deref(),
+            ) {
+                if let Some(cc_resp) = self.transceive(vec![0x00, 0xB0, 0x00, 0x00, 0x0F]).await {
+                    if is_sw_ok(&cc_resp) && cc_resp.len() >= 13 {
+                        let cc = &cc_resp[..cc_resp.len() - 2];
+                        type4_cc_hex = Some(encode_hex_upper(cc));
+                        let (fid_hi, fid_lo) = if cc.len() >= 11 {
+                            (cc[9], cc[10])
+                        } else {
+                            (0xE1, 0x04)
+                        };
+                        if is_sw_ok_opt(
+                            self.transceive(vec![0x00, 0xA4, 0x00, 0x0C, 0x02, fid_hi, fid_lo])
+                                .await
+                                .as_deref(),
+                        ) {
+                            if let Some(len_resp) =
+                                self.transceive(vec![0x00, 0xB0, 0x00, 0x00, 0x02]).await
+                            {
+                                if is_sw_ok(&len_resp) && len_resp.len() >= 4 {
+                                    let ndef_len =
+                                        u16::from_be_bytes([len_resp[0], len_resp[1]]) as usize;
+                                    let capped = ndef_len.min(8192);
+                                    let mut off = 0usize;
+                                    while off < capped {
+                                        let chunk = (capped - off).min(128) as u8;
+                                        let file_off = (2 + off) as u16;
+                                        let cmd = vec![
+                                            0x00,
+                                            0xB0,
+                                            (file_off >> 8) as u8,
+                                            (file_off & 0xFF) as u8,
+                                            chunk,
+                                        ];
+                                        let Some(part) = self.transceive(cmd).await else {
+                                            break;
+                                        };
+                                        if !is_sw_ok(&part) || part.len() <= 2 {
+                                            break;
+                                        }
+                                        let data = &part[..part.len() - 2];
+                                        if data.is_empty() {
+                                            break;
+                                        }
+                                        type4_ndef_buf.extend_from_slice(data);
+                                        off += data.len();
+                                    }
+                                    if type4_ndef_buf.len() > capped {
+                                        type4_ndef_buf.truncate(capped);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if tag.is_mifare_ultralight()
+            || (tag.is_nfc_a() && !tag.is_mifare_classic() && tag.sak == 0x00)
+        {
+            page_size = 4;
+            if let Some(p0) = self.transceive(vec![0x30, 0x00]).await {
+                if !p0.is_empty() {
+                    let take = p0.len().min(16);
+                    pages_buf.extend_from_slice(&p0[..take]);
+                }
+            } else {
+                read_error = Some("Sin respuesta al leer las páginas iniciales".to_string());
+            }
+
+            if pages_buf.len() >= 16 {
+                let cc_size = if pages_buf[12] == 0xE1 {
+                    (pages_buf[14] as usize) * 8
+                } else {
+                    0
+                };
+                let max_bytes = if cc_size > 0 {
+                    (16 + cc_size + 16).min(1024)
+                } else {
+                    256
+                };
+
+                let mut page = 4usize;
+                while pages_buf.len() < max_bytes && page <= 240 {
+                    let Some(chunk) = self.transceive(vec![0x30, page as u8]).await else {
+                        if pages_buf.len() <= 16 {
+                            read_error = Some(
+                                "Lectura de páginas NDEF bloqueada o fuera de alcance".to_string(),
+                            );
+                        }
+                        break;
+                    };
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    let take = chunk.len().min(16);
+                    pages_buf.extend_from_slice(&chunk[..take]);
+                    if type2_tlv_complete(&pages_buf[16..]) {
+                        break;
+                    }
+                    page += 4;
+                }
+
+                // Probar GET_VERSION al final para no dejar en HALT etiquetas Ultralight sin soporte 0x60
+                if let Some(ver) = self.transceive(vec![0x60]).await {
+                    if ver.len() >= 7 {
+                        get_version_hex = Some(encode_hex_upper(&ver));
+                        if let Some(cfg_page) = ntag_config_base_page(&ver) {
+                            if let Some(cfg) = self.transceive(vec![0x30, cfg_page]).await {
+                                if !cfg.is_empty() {
+                                    cfg_start_page = Some(cfg_page as u16);
+                                    cfg_pages_hex =
+                                        Some(encode_hex_upper(&cfg[..cfg.len().min(16)]));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        IpcEvent::TagInspected {
+            uid,
+            technologies: techs,
+            atqa_hex,
+            sak_hex,
+            historical_hex,
+            get_version_hex,
+            pages_hex: encode_hex_upper(&pages_buf),
+            page_size,
+            cfg_pages_hex,
+            cfg_start_page,
+            type4_cc_hex,
+            type4_ndef_hex: encode_hex_upper(&type4_ndef_buf),
+            read_error,
+        }
+    }
+
     async fn handle_client(&self, socket: TcpStream, peer_endpoint: String) {
         if let Err(e) = socket.set_nodelay(true) {
             warn!("No se pudo configurar TCP_NODELAY: {}", e);
@@ -898,6 +1116,7 @@ impl BridgeTcpServer {
                 st.tag_present = false;
                 st.tag_uid = None;
                 st.tag_technologies.clear();
+                st.current_tag = None;
             }
             {
                 let mut handler = self.ccid_handler.lock().await;
@@ -1120,6 +1339,7 @@ impl BridgeTcpServer {
                         st.tag_present = true;
                         st.tag_uid = Some(uid_hex.clone());
                         st.tag_technologies = techs.clone();
+                        st.current_tag = Some(tag.clone());
                     }
                     {
                         let mut handler = self.ccid_handler.lock().await;
@@ -1144,6 +1364,7 @@ impl BridgeTcpServer {
                     st.tag_present = false;
                     st.tag_uid = None;
                     st.tag_technologies.clear();
+                    st.current_tag = None;
                 }
                 {
                     let mut handler = self.ccid_handler.lock().await;
@@ -1462,4 +1683,76 @@ fn parse_device_state(payload: &[u8]) -> Option<(bool, Option<String>)> {
         None
     };
     Some((paused, reason))
+}
+
+fn encode_hex_upper(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02X}", b)).collect()
+}
+
+fn is_sw_ok(resp: &[u8]) -> bool {
+    resp.len() >= 2 && resp[resp.len() - 2] == 0x90 && resp[resp.len() - 1] == 0x00
+}
+
+fn is_sw_ok_opt(resp: Option<&[u8]>) -> bool {
+    resp.is_some_and(is_sw_ok)
+}
+
+fn type2_tlv_complete(user_bytes: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i < user_bytes.len() {
+        let t = user_bytes[i];
+        i += 1;
+        match t {
+            0x00 => continue,
+            0xFE => return true,
+            _ => {
+                if i >= user_bytes.len() {
+                    return false;
+                }
+                let len = if user_bytes[i] == 0xFF {
+                    if i + 2 >= user_bytes.len() {
+                        return false;
+                    }
+                    let l = u16::from_be_bytes([user_bytes[i + 1], user_bytes[i + 2]]) as usize;
+                    i += 3;
+                    l
+                } else {
+                    let l = user_bytes[i] as usize;
+                    i += 1;
+                    l
+                };
+                if i + len > user_bytes.len() {
+                    return false;
+                }
+                i += len;
+                if t == 0x03 && i < user_bytes.len() && user_bytes[i] == 0xFE {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn ntag_config_base_page(ver: &[u8]) -> Option<u8> {
+    let off = if ver.len() >= 8 && ver[1] == 0x04 {
+        1
+    } else if ver.len() >= 7 && ver[0] == 0x04 {
+        0
+    } else {
+        return None;
+    };
+    if ver[off + 1] != 0x04 {
+        return None;
+    }
+    let sub_type = ver[off + 2];
+    let storage = ver[off + 5];
+    match (sub_type, storage) {
+        (0x02, 0x0B) => Some(16),
+        (_, 0x0E) => Some(37),
+        (_, 0x0F) => Some(41),
+        (_, 0x11) => Some(131),
+        (_, 0x13) => Some(227),
+        _ => None,
+    }
 }
