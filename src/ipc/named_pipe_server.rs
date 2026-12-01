@@ -882,6 +882,22 @@ impl NamedPipeIpcServer {
                                                                 let _ = tx_clone.send(evt);
                                                             });
                                                         }
+                                                        IpcCommand::WriteAttachedTag { ndef_hex, verify } => {
+                                                            let coord_clone = Arc::clone(coord);
+                                                            let tx_clone = this.event_sender.clone();
+                                                            tokio::spawn(async move {
+                                                                let evt = coord_clone.write_attached_tag(&ndef_hex, verify).await;
+                                                                let _ = tx_clone.send(evt);
+                                                            });
+                                                        }
+                                                        IpcCommand::SendHceCommand { enable, ndef_hex, summary } => {
+                                                            let coord_clone = Arc::clone(coord);
+                                                            let tx_clone = this.event_sender.clone();
+                                                            tokio::spawn(async move {
+                                                                let evt = coord_clone.send_hce_sync_data(enable, &ndef_hex, &summary).await;
+                                                                let _ = tx_clone.send(evt);
+                                                            });
+                                                        }
                                                         IpcCommand::SetUsbPriority { .. }
                                                         | IpcCommand::SetUsbEnabled { .. }
                                                         | IpcCommand::SetTcpEnabled { .. }

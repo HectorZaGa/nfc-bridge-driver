@@ -25,6 +25,9 @@ pub enum MessageType {
     SwitchTransport = 0x41,
     ProfileRevoked = 0x42,
 
+    // Datos sincronizados de Tools (HCE / Perfiles / Dumps)
+    SyncData = 0x50,
+
     // Error
     ErrorFrame = 0xFF,
 }
@@ -46,6 +49,7 @@ impl MessageType {
             0x40 => Some(Self::UsbPriorityHint),
             0x41 => Some(Self::SwitchTransport),
             0x42 => Some(Self::ProfileRevoked),
+            0x50 => Some(Self::SyncData),
             0xFF => Some(Self::ErrorFrame),
             _ => None,
         }

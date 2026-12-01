@@ -49,6 +49,8 @@ pub enum IpcCommand {
     SetAutoAcceptMobileSwitch { enabled: bool },
     RespondMobileSwitch { request_id: String, accept: bool },
     InspectAttachedTag,
+    WriteAttachedTag { ndef_hex: String, verify: bool },
+    SendHceCommand { enable: bool, ndef_hex: String, summary: String },
 }
 
 /// Eventos emitidos en tiempo real por el Driver hacia las aplicaciones de escritorio.
@@ -205,6 +207,17 @@ pub enum IpcEvent {
         read_error: Option<String>,
     },
     TagDetached,
+    TagWriteResult {
+        success: bool,
+        bytes_written: usize,
+        verified: bool,
+        message: String,
+    },
+    HceEmulationResult {
+        success: bool,
+        active: bool,
+        message: String,
+    },
     Error {
         message: String,
     },

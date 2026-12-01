@@ -946,6 +946,343 @@ impl BridgeTcpServer {
         }
     }
 
+    /// Escribe un mensaje NDEF (en bytes hexadecimales) sobre la etiqueta NFC actualmente presente.
+    pub async fn write_attached_tag(&self, ndef_hex: &str, verify: bool) -> IpcEvent {
+        let Some(ndef_bytes) = decode_hex_bytes(ndef_hex) else {
+            return IpcEvent::TagWriteResult {
+                success: false,
+                bytes_written: 0,
+                verified: false,
+                message: "Payload NDEF inválido (hex)".to_string(),
+            };
+        };
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return IpcEvent::TagWriteResult {
+                success: false,
+                bytes_written: 0,
+                verified: false,
+                message: "Modo Solo Lectura activo en el driver".to_string(),
+            };
+        }
+
+        let (connected, paused, tag_opt) = {
+            let st = self.runtime_status.lock().await;
+            (
+                st.connected,
+                st.paused || self.is_paused.load(Ordering::Relaxed),
+                st.current_tag.clone(),
+            )
+        };
+        let Some(tag) = tag_opt.filter(|_| connected && !paused) else {
+            return IpcEvent::TagWriteResult {
+                success: false,
+                bytes_written: 0,
+                verified: false,
+                message: if !connected {
+                    "Dispositivo móvil desconectado".to_string()
+                } else if paused {
+                    "Puente NFC en pausa".to_string()
+                } else {
+                    "Acerca una etiqueta NFC al teléfono para escribir".to_string()
+                },
+            };
+        };
+
+        if tag.is_iso_dep() {
+            let err = |msg: String| IpcEvent::TagWriteResult {
+                success: false,
+                bytes_written: 0,
+                verified: false,
+                message: msg,
+            };
+            if !is_sw_ok_opt(
+                self.transceive(vec![
+                    0x00, 0xA4, 0x04, 0x00, 0x07, 0xD2, 0x76, 0x00, 0x00, 0x85, 0x01, 0x01, 0x00,
+                ])
+                .await
+                .as_deref(),
+            ) {
+                return err("La etiqueta Type 4 no expone la aplicación NDEF".to_string());
+            }
+            if !is_sw_ok_opt(
+                self.transceive(vec![0x00, 0xA4, 0x00, 0x0C, 0x02, 0xE1, 0x03])
+                    .await
+                    .as_deref(),
+            ) {
+                return err("No se pudo seleccionar el archivo CC (E103)".to_string());
+            }
+            let Some(cc_resp) = self.transceive(vec![0x00, 0xB0, 0x00, 0x00, 0x0F]).await else {
+                return err("Sin respuesta leyendo Capability Container Type 4".to_string());
+            };
+            if !is_sw_ok(&cc_resp) || cc_resp.len() < 15 {
+                return err("Capability Container Type 4 inválido".to_string());
+            }
+            let cc = &cc_resp[..cc_resp.len() - 2];
+            if cc.len() >= 15 && cc[14] != 0x00 {
+                return err("Etiqueta Type 4 protegida contra escritura".to_string());
+            }
+            let fid_hi = cc.get(9).copied().unwrap_or(0xE1);
+            let fid_lo = cc.get(10).copied().unwrap_or(0x04);
+            let max_file_size = u16::from_be_bytes([
+                cc.get(11).copied().unwrap_or(0x04),
+                cc.get(12).copied().unwrap_or(0x00),
+            ]) as usize;
+            let needed = ndef_bytes.len() + 2;
+            if max_file_size > 0 && needed > max_file_size {
+                return err(format!(
+                    "Mensaje NDEF ({} B) excede capacidad Type 4 ({} B)",
+                    ndef_bytes.len(),
+                    max_file_size.saturating_sub(2)
+                ));
+            }
+            if !is_sw_ok_opt(
+                self.transceive(vec![0x00, 0xA4, 0x00, 0x0C, 0x02, fid_hi, fid_lo])
+                    .await
+                    .as_deref(),
+            ) {
+                return err("No se pudo seleccionar el archivo NDEF Type 4".to_string());
+            }
+            // Poner NLEN = 0 antes de escribir cuerpo
+            if !is_sw_ok_opt(
+                self.transceive(vec![0x00, 0xD6, 0x00, 0x00, 0x02, 0x00, 0x00])
+                    .await
+                    .as_deref(),
+            ) {
+                return err("Fallo reiniciando cabecera NLEN en etiqueta Type 4".to_string());
+            }
+            let mut off = 0usize;
+            while off < ndef_bytes.len() {
+                let chunk_len = (ndef_bytes.len() - off).min(52);
+                let file_off = (2 + off) as u16;
+                let mut cmd = Vec::with_capacity(5 + chunk_len);
+                cmd.extend_from_slice(&[
+                    0x00,
+                    0xD6,
+                    (file_off >> 8) as u8,
+                    (file_off & 0xFF) as u8,
+                    chunk_len as u8,
+                ]);
+                cmd.extend_from_slice(&ndef_bytes[off..off + chunk_len]);
+                if !is_sw_ok_opt(self.transceive(cmd).await.as_deref()) {
+                    return err(format!("Fallo escribiendo NDEF Type 4 en offset {}", off));
+                }
+                off += chunk_len;
+            }
+            let nlen = ndef_bytes.len() as u16;
+            if !is_sw_ok_opt(
+                self.transceive(vec![
+                    0x00,
+                    0xD6,
+                    0x00,
+                    0x00,
+                    0x02,
+                    (nlen >> 8) as u8,
+                    (nlen & 0xFF) as u8,
+                ])
+                .await
+                .as_deref(),
+            ) {
+                return err("Fallo actualizando NLEN final en etiqueta Type 4".to_string());
+            }
+
+            if verify {
+                let mut read_back = Vec::with_capacity(ndef_bytes.len());
+                let mut r_off = 0usize;
+                while r_off < ndef_bytes.len() {
+                    let chunk = (ndef_bytes.len() - r_off).min(120) as u8;
+                    let file_off = (2 + r_off) as u16;
+                    let Some(part) = self
+                        .transceive(vec![
+                            0x00,
+                            0xB0,
+                            (file_off >> 8) as u8,
+                            (file_off & 0xFF) as u8,
+                            chunk,
+                        ])
+                        .await
+                    else {
+                        return err("No se pudo verificar lectura Type 4".to_string());
+                    };
+                    if !is_sw_ok(&part) || part.len() <= 2 {
+                        return err("Lectura de verificación Type 4 falló".to_string());
+                    }
+                    read_back.extend_from_slice(&part[..part.len() - 2]);
+                    r_off += part.len() - 2;
+                }
+                if read_back.get(..ndef_bytes.len()) != Some(ndef_bytes.as_slice()) {
+                    return err("La verificación byte a byte Type 4 no coincide".to_string());
+                }
+            }
+
+            return IpcEvent::TagWriteResult {
+                success: true,
+                bytes_written: ndef_bytes.len(),
+                verified: verify,
+                message: if verify {
+                    format!("Escrito y verificado ({} B Type 4)", ndef_bytes.len())
+                } else {
+                    format!("Escrito correctamente ({} B Type 4)", ndef_bytes.len())
+                },
+            };
+        }
+
+        if tag.is_mifare_ultralight()
+            || (tag.is_nfc_a() && !tag.is_mifare_classic() && tag.sak == 0x00)
+        {
+            let err = |msg: String| IpcEvent::TagWriteResult {
+                success: false,
+                bytes_written: 0,
+                verified: false,
+                message: msg,
+            };
+            let Some(p0) = self.transceive(vec![0x30, 0x00]).await else {
+                return err("Sin respuesta al leer páginas iniciales de la etiqueta".to_string());
+            };
+            if p0.len() < 16 {
+                return err("Respuesta incompleta de páginas Type 2".to_string());
+            }
+            if p0[12] != 0xE1 {
+                return err("Etiqueta sin formatear (Capability Container Type 2 ausente)".to_string());
+            }
+            if p0[15] != 0x00 {
+                return err("Etiqueta Type 2 protegida contra escritura".to_string());
+            }
+            let cc_capacity = (p0[14] as usize) * 8;
+            let tlv = build_type2_ndef_tlv(&ndef_bytes);
+            if tlv.len() > cc_capacity {
+                return err(format!(
+                    "TLV NDEF ({} B) excede capacidad disponible ({} B)",
+                    tlv.len(),
+                    cc_capacity
+                ));
+            }
+            let total_pages = tlv.len() / 4;
+            for idx in 0..total_pages {
+                let page = (4 + idx) as u8;
+                let off = idx * 4;
+                let cmd = vec![
+                    0xA2,
+                    page,
+                    tlv[off],
+                    tlv[off + 1],
+                    tlv[off + 2],
+                    tlv[off + 3],
+                ];
+                if self.transceive(cmd).await.is_none() {
+                    return err(format!("Fallo escribiendo página Type 2 #{}", page));
+                }
+            }
+            if verify {
+                let mut verified_buf = Vec::with_capacity(tlv.len() + 16);
+                let mut page = 4usize;
+                while verified_buf.len() < tlv.len() {
+                    let Some(chunk) = self.transceive(vec![0x30, page as u8]).await else {
+                        return err(format!("Fallo leyendo página #{} para verificar", page));
+                    };
+                    if chunk.len() < 4 {
+                        return err(format!("Lectura de verificación incompleta en página #{}", page));
+                    }
+                    verified_buf.extend_from_slice(&chunk[..chunk.len().min(16)]);
+                    page += 4;
+                }
+                if verified_buf.get(..tlv.len()) != Some(tlv.as_slice()) {
+                    return err("La verificación byte a byte Type 2 no coincide".to_string());
+                }
+            }
+            return IpcEvent::TagWriteResult {
+                success: true,
+                bytes_written: ndef_bytes.len(),
+                verified: verify,
+                message: if verify {
+                    format!("Escrito y verificado ({} B NDEF)", ndef_bytes.len())
+                } else {
+                    format!("Escrito correctamente ({} B NDEF)", ndef_bytes.len())
+                },
+            };
+        }
+
+        IpcEvent::TagWriteResult {
+            success: false,
+            bytes_written: 0,
+            verified: false,
+            message: "Escritura por Sync disponible para Type 2 (NTAG/Ultralight) y Type 4 (DESFire/ISO-DEP)".to_string(),
+        }
+    }
+
+    /// Envía un comando HCE Start/Stop hacia Android usando la trama SyncData (0x50).
+    pub async fn send_hce_sync_data(
+        &self,
+        enable: bool,
+        ndef_hex: &str,
+        summary: &str,
+    ) -> IpcEvent {
+        let client_tx = {
+            let guard = self.active_client_tx.lock().await;
+            guard.clone()
+        };
+        let Some(tx) = client_tx else {
+            return IpcEvent::HceEmulationResult {
+                success: false,
+                active: false,
+                message: "Conecta un teléfono Android por Sync para emular HCE".to_string(),
+            };
+        };
+
+        let body = if enable {
+            let Some(bytes) = decode_hex_bytes(ndef_hex) else {
+                return IpcEvent::HceEmulationResult {
+                    success: false,
+                    active: false,
+                    message: "Payload NDEF inválido para HCE".to_string(),
+                };
+            };
+            if bytes.is_empty() {
+                return IpcEvent::HceEmulationResult {
+                    success: false,
+                    active: false,
+                    message: "Agrega al menos un registro antes de emular HCE".to_string(),
+                };
+            }
+            bytes
+        } else {
+            Vec::new()
+        };
+
+        let kind: u8 = if enable { 0x05 } else { 0x06 };
+        let ts_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let name_bytes = summary.as_bytes();
+        let name_len = name_bytes.len().min(u16::MAX as usize);
+        let mut payload = Vec::with_capacity(11 + name_len + body.len());
+        payload.push(kind);
+        payload.extend_from_slice(&ts_ms.to_be_bytes());
+        payload.extend_from_slice(&(name_len as u16).to_be_bytes());
+        payload.extend_from_slice(&name_bytes[..name_len]);
+        payload.extend_from_slice(&body);
+
+        let seq = self.sequence_counter.fetch_add(1, Ordering::SeqCst);
+        let frame = NfcBridgeFrame::new(MessageType::SyncData, seq, payload);
+        if let Err(e) = tx.send(frame).await {
+            return IpcEvent::HceEmulationResult {
+                success: false,
+                active: false,
+                message: format!("No se pudo enviar HCE por Sync: {}", e),
+            };
+        }
+
+        IpcEvent::HceEmulationResult {
+            success: true,
+            active: enable,
+            message: if enable {
+                format!("HCE activo en Android ({} B)", body.len())
+            } else {
+                "Emulación HCE detenida en Android".to_string()
+            },
+        }
+    }
+
     async fn handle_client(&self, socket: TcpStream, peer_endpoint: String) {
         if let Err(e) = socket.set_nodelay(true) {
             warn!("No se pudo configurar TCP_NODELAY: {}", e);
@@ -1687,6 +2024,36 @@ fn parse_device_state(payload: &[u8]) -> Option<(bool, Option<String>)> {
 
 fn encode_hex_upper(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02X}", b)).collect()
+}
+
+fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
+    let clean: String = hex.chars().filter(|c| !c.is_whitespace() && *c != ':').collect();
+    if !clean.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let byte = u8::from_str_radix(&clean[i..i + 2], 16).ok()?;
+        out.push(byte);
+    }
+    Some(out)
+}
+
+fn build_type2_ndef_tlv(ndef_bytes: &[u8]) -> Vec<u8> {
+    let mut tlv = Vec::with_capacity(ndef_bytes.len() + 8);
+    tlv.push(0x03);
+    if ndef_bytes.len() < 0xFF {
+        tlv.push(ndef_bytes.len() as u8);
+    } else {
+        tlv.push(0xFF);
+        tlv.extend_from_slice(&(ndef_bytes.len() as u16).to_be_bytes());
+    }
+    tlv.extend_from_slice(ndef_bytes);
+    tlv.push(0xFE);
+    while !tlv.len().is_multiple_of(4) {
+        tlv.push(0x00);
+    }
+    tlv
 }
 
 fn is_sw_ok(resp: &[u8]) -> bool {
