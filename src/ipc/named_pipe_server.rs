@@ -921,6 +921,18 @@ impl NamedPipeIpcServer {
                                                                 }
                                                             });
                                                         }
+                                                        IpcCommand::RequestRemoteContacts => {
+                                                            let coord_clone = Arc::clone(coord);
+                                                            let tx_clone = this.event_sender.clone();
+                                                            tokio::spawn(async move {
+                                                                if !coord_clone.request_remote_sync_query(0x0B, "contacts").await {
+                                                                    let _ = tx_clone.send(IpcEvent::RemoteContactsResult {
+                                                                        status: "disconnected".to_string(),
+                                                                        contacts_json: "[]".to_string(),
+                                                                    });
+                                                                }
+                                                            });
+                                                        }
                                                         IpcCommand::SetUsbPriority { .. }
                                                         | IpcCommand::SetUsbEnabled { .. }
                                                         | IpcCommand::SetTcpEnabled { .. }

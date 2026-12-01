@@ -53,6 +53,7 @@ pub enum IpcCommand {
     SendHceCommand { enable: bool, ndef_hex: String, summary: String },
     RequestRemoteApps,
     RequestRemoteFiles { scope: String },
+    RequestRemoteContacts,
 }
 
 /// Eventos emitidos en tiempo real por el Driver hacia las aplicaciones de escritorio.
@@ -223,9 +224,16 @@ pub enum IpcEvent {
     RemoteAppsResult {
         apps_json: String,
     },
+    RemoteAppIconsChunk {
+        icons_json: String,
+    },
     RemoteFilesResult {
         scope: String,
         files_json: String,
+    },
+    RemoteContactsResult {
+        status: String,
+        contacts_json: String,
     },
     Error {
         message: String,

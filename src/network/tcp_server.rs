@@ -1889,6 +1889,17 @@ impl BridgeTcpServer {
                                     files_json: json_str,
                                 });
                             }
+                            0x0C => {
+                                let _ = self.event_tx.send(IpcEvent::RemoteContactsResult {
+                                    status: name,
+                                    contacts_json: json_str,
+                                });
+                            }
+                            0x0D => {
+                                let _ = self.event_tx.send(IpcEvent::RemoteAppIconsChunk {
+                                    icons_json: json_str,
+                                });
+                            }
                             _ => {}
                         }
                     }
