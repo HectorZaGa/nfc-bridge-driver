@@ -1249,18 +1249,7 @@ impl BridgeTcpServer {
         };
 
         let kind: u8 = if enable { 0x05 } else { 0x06 };
-        let ts_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        let name_bytes = summary.as_bytes();
-        let name_len = name_bytes.len().min(u16::MAX as usize);
-        let mut payload = Vec::with_capacity(11 + name_len + body.len());
-        payload.push(kind);
-        payload.extend_from_slice(&ts_ms.to_be_bytes());
-        payload.extend_from_slice(&(name_len as u16).to_be_bytes());
-        payload.extend_from_slice(&name_bytes[..name_len]);
-        payload.extend_from_slice(&body);
+        let payload = encode_sync_data_packet(kind, summary, &body);
 
         let seq = self.sequence_counter.fetch_add(1, Ordering::SeqCst);
         let frame = NfcBridgeFrame::new(MessageType::SyncData, seq, payload);
@@ -1281,6 +1270,21 @@ impl BridgeTcpServer {
                 "Emulación HCE detenida en Android".to_string()
             },
         }
+    }
+
+    /// Envía una consulta SyncData (`REMOTE_APPS_REQ` / `REMOTE_FILES_REQ`) al móvil conectado.
+    pub async fn request_remote_sync_query(&self, kind: u8, item_name: &str) -> bool {
+        let client_tx = {
+            let guard = self.active_client_tx.lock().await;
+            guard.clone()
+        };
+        let Some(tx) = client_tx else {
+            return false;
+        };
+        let payload = encode_sync_data_packet(kind, item_name, &[]);
+        let seq = self.sequence_counter.fetch_add(1, Ordering::SeqCst);
+        let frame = NfcBridgeFrame::new(MessageType::SyncData, seq, payload);
+        tx.send(frame).await.is_ok()
     }
 
     async fn handle_client(&self, socket: TcpStream, peer_endpoint: String) {
@@ -1869,6 +1873,28 @@ impl BridgeTcpServer {
                 }
                 false
             }
+            MessageType::SyncData => {
+                if authenticated {
+                    if let Some((kind, name, body)) = decode_sync_data_packet(&frame.payload) {
+                        let json_str = String::from_utf8_lossy(&body).to_string();
+                        match kind {
+                            0x08 => {
+                                let _ = self.event_tx.send(IpcEvent::RemoteAppsResult {
+                                    apps_json: json_str,
+                                });
+                            }
+                            0x0A => {
+                                let _ = self.event_tx.send(IpcEvent::RemoteFilesResult {
+                                    scope: name,
+                                    files_json: json_str,
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                false
+            }
             _ => {
                 info!("Trama recibida: tipo={:?}, seq={}", frame.message_type, frame.sequence_id);
                 false
@@ -2020,6 +2046,36 @@ fn parse_device_state(payload: &[u8]) -> Option<(bool, Option<String>)> {
         None
     };
     Some((paused, reason))
+}
+
+fn encode_sync_data_packet(kind: u8, item_name: &str, body: &[u8]) -> Vec<u8> {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let name_bytes = item_name.as_bytes();
+    let name_len = name_bytes.len().min(u16::MAX as usize);
+    let mut payload = Vec::with_capacity(11 + name_len + body.len());
+    payload.push(kind);
+    payload.extend_from_slice(&ts_ms.to_be_bytes());
+    payload.extend_from_slice(&(name_len as u16).to_be_bytes());
+    payload.extend_from_slice(&name_bytes[..name_len]);
+    payload.extend_from_slice(body);
+    payload
+}
+
+fn decode_sync_data_packet(bytes: &[u8]) -> Option<(u8, String, Vec<u8>)> {
+    if bytes.len() < 11 {
+        return None;
+    }
+    let kind = bytes[0];
+    let name_len = u16::from_be_bytes([bytes[9], bytes[10]]) as usize;
+    if 11 + name_len > bytes.len() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&bytes[11..11 + name_len]).to_string();
+    let body = bytes[11 + name_len..].to_vec();
+    Some((kind, name, body))
 }
 
 fn encode_hex_upper(bytes: &[u8]) -> String {

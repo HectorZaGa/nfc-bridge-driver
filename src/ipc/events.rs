@@ -51,6 +51,8 @@ pub enum IpcCommand {
     InspectAttachedTag,
     WriteAttachedTag { ndef_hex: String, verify: bool },
     SendHceCommand { enable: bool, ndef_hex: String, summary: String },
+    RequestRemoteApps,
+    RequestRemoteFiles { scope: String },
 }
 
 /// Eventos emitidos en tiempo real por el Driver hacia las aplicaciones de escritorio.
@@ -217,6 +219,13 @@ pub enum IpcEvent {
         success: bool,
         active: bool,
         message: String,
+    },
+    RemoteAppsResult {
+        apps_json: String,
+    },
+    RemoteFilesResult {
+        scope: String,
+        files_json: String,
     },
     Error {
         message: String,

@@ -898,6 +898,29 @@ impl NamedPipeIpcServer {
                                                                 let _ = tx_clone.send(evt);
                                                             });
                                                         }
+                                                        IpcCommand::RequestRemoteApps => {
+                                                            let coord_clone = Arc::clone(coord);
+                                                            let tx_clone = this.event_sender.clone();
+                                                            tokio::spawn(async move {
+                                                                if !coord_clone.request_remote_sync_query(0x07, "apps").await {
+                                                                    let _ = tx_clone.send(IpcEvent::RemoteAppsResult {
+                                                                        apps_json: "[]".to_string(),
+                                                                    });
+                                                                }
+                                                            });
+                                                        }
+                                                        IpcCommand::RequestRemoteFiles { scope } => {
+                                                            let coord_clone = Arc::clone(coord);
+                                                            let tx_clone = this.event_sender.clone();
+                                                            tokio::spawn(async move {
+                                                                if !coord_clone.request_remote_sync_query(0x09, &scope).await {
+                                                                    let _ = tx_clone.send(IpcEvent::RemoteFilesResult {
+                                                                        scope,
+                                                                        files_json: "[]".to_string(),
+                                                                    });
+                                                                }
+                                                            });
+                                                        }
                                                         IpcCommand::SetUsbPriority { .. }
                                                         | IpcCommand::SetUsbEnabled { .. }
                                                         | IpcCommand::SetTcpEnabled { .. }
